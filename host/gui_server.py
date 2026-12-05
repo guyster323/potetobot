@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import gui_characters
+import gui_flash
+import gui_onboard
+import gui_packs
 import gui_ports
 import gui_providers
 import gui_serial
@@ -28,17 +32,18 @@ PAGE = Path(__file__).with_name("gui_page.html")
 HOST = "127.0.0.1"
 PORT = 8765
 FRAME_PREFIX = "/frames/"
+AVATAR_PREFIX = "/avatars/"
 
-_ORCA_NAMES = {"names": None}
+_ORCA_BOTS = {"bots": None}
 
 
-def known_orca_names(force=False):
-    if force or _ORCA_NAMES["names"] is None:
+def known_orca_bots(force=False):
+    if force or _ORCA_BOTS["bots"] is None:
         listed = gui_providers.list_orca_bots()
         if not listed["ok"]:
             return None, listed.get("error") or "orca list failed"
-        _ORCA_NAMES["names"] = {bot["name"] for bot in listed["bots"]}
-    return _ORCA_NAMES["names"], ""
+        _ORCA_BOTS["bots"] = listed["bots"]
+    return _ORCA_BOTS["bots"], ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -91,6 +96,25 @@ class Handler(BaseHTTPRequestHandler):
             return None
         return file_path
 
+    def _avatar_file(self, path):
+        relative = unquote(path[len(AVATAR_PREFIX):])
+        if not relative or "/" in relative or "\\" in relative or ".." in relative:
+            return None
+        folder = (ROOT / "assets" / "avatars").resolve()
+        file_path = (folder / relative).resolve()
+        try:
+            file_path.relative_to(folder)
+        except ValueError:
+            return None
+        if file_path.suffix.lower() != ".webp" or not file_path.is_file():
+            return None
+        if file_path.stem != relative[:-5]:
+            return None
+        allowed = {item["id"] for item in gui_characters.catalog()["characters"] if item.get("previewKind") == "avatar"}
+        if file_path.stem not in allowed:
+            return None
+        return file_path
+
     def _expected_origin(self):
         port = self.server.server_address[1]
         return f"http://{HOST}:{port}"
@@ -126,6 +150,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._send(200, file_path.read_bytes(), "image/png")
             return
+        if parsed.path.startswith(AVATAR_PREFIX):
+            file_path = self._avatar_file(parsed.path)
+            if file_path is None:
+                self._json(404, {"error": "avatar missing"})
+                return
+            self._send(200, file_path.read_bytes(), "image/webp")
+            return
         if parsed.path == "/api/settings":
             try:
                 self._json(200, gui_settings.load())
@@ -138,8 +169,51 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/characters":
             self._json(200, gui_characters.catalog())
             return
+        if parsed.path == "/api/upload-plan":
+            query = parse_qs(parsed.query)
+            character = (query.get("characterId") or [""])[0]
+            self._json(200, gui_flash.approved_plan(character))
+            return
         if parsed.path == "/api/ports":
             self._json(200, gui_ports.adapter_report())
+            return
+        if parsed.path == "/api/onboard":
+            self._json(200, gui_onboard.snapshot(self.server.onboard))
+            return
+        if parsed.path == "/api/route":
+            query = parse_qs(parsed.query)
+            provider = (query.get("provider") or [self.server.onboard["provider"]])[0]
+            if provider == "grok_bot":
+                status = gui_providers.grok_status()
+                sendable = status.get("sendable") is True
+                self._json(200, {
+                    "status": "sendable" if sendable else (status["reason"] or "accessibility_unarmed"),
+                    "sendable": sendable,
+                    "chatId": "",
+                    "titles": status.get("ambiguousNames") or [],
+                    "chats": [],
+                    "grok": status,
+                    "choice": gui_onboard.snapshot(self.server.onboard),
+                })
+                return
+            bot_id = (query.get("botId") or [self.server.onboard["botId"]])[0]
+            chat_id = (query.get("chatId") or [self.server.onboard["chatId"]])[0]
+            try:
+                decision = gui_onboard.decide(bot_id, chat_id)
+            except (OSError, subprocess.TimeoutExpired, RuntimeError) as exc:
+                self._json(502, {
+                    "status": "route_failed",
+                    "sendable": False,
+                    "error": str(exc),
+                    "step": "session",
+                    "retryStep": "session",
+                    "choice": gui_onboard.snapshot(self.server.onboard),
+                })
+                return
+            decision["choice"] = gui_onboard.snapshot(self.server.onboard)
+            decision["step"] = "session"
+            decision["retryStep"] = "session"
+            self._json(200, decision)
             return
         if parsed.path == "/api/bots":
             query = parse_qs(parsed.query)
@@ -153,7 +227,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             listed = gui_providers.list_orca_bots(needle)
             if listed["ok"] and not needle:
-                _ORCA_NAMES["names"] = {bot["name"] for bot in listed["bots"]}
+                _ORCA_BOTS["bots"] = listed["bots"]
             self._json(200, listed)
             return
         self._json(404, {"error": "not found"})
@@ -164,8 +238,10 @@ class Handler(BaseHTTPRequestHandler):
                 "port": gui_session.clean_port(body.get("port")),
                 "provider": body.get("provider"),
                 "botId": gui_settings.normalize({"botId": body.get("botId", ""), "provider": "orca_bots"})["botId"],
+                "chatId": gui_onboard.clean_chat_id(body.get("chatId")),
                 "grokBotId": gui_settings.normalize({"grokBotId": body.get("grokBotId", ""), "provider": "grok_bot"})["grokBotId"],
                 "sttLanguage": body.get("sttLanguage"),
+                "autoSend": body.get("autoSend") is True,
             }
         except ValueError as exc:
             self._json(400, {"error": str(exc)})
@@ -180,6 +256,23 @@ class Handler(BaseHTTPRequestHandler):
         if started.get("accepted") is False and started.get("error") == "session already running":
             self._json(409, {"error": "session already running", "state": started.get("state", "")})
             return
+        if started.get("accepted") is False and started.get("error") == "port busy":
+            self._json(409, started)
+            return
+        if started.get("accepted") is not False:
+            try:
+                gui_onboard.select_session(
+                    self.server.onboard,
+                    {
+                        "provider": pinned["provider"],
+                        "botId": pinned["botId"],
+                        "chatId": pinned["chatId"],
+                        "grokBotId": pinned["grokBotId"],
+                    },
+                )
+            except ValueError as exc:
+                self._json(400, {"error": str(exc)})
+                return
         self._json(200, started)
 
     def do_POST(self):
@@ -203,6 +296,17 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/api/session/stop":
             self._json(200, self.server.supervisor.stop())
             return
+        if parsed.path == "/api/session/arm":
+            flag = body.get("autoSend")
+            if flag is not True and flag is not False:
+                self._json(400, {"error": "autoSend"})
+                return
+            result = self.server.supervisor.set_auto_send(flag)
+            if result.get("accepted") is False:
+                self._json(409, result)
+                return
+            self._json(200, result)
+            return
         if parsed.path == "/api/settings":
             try:
                 data = gui_settings.normalize(body)
@@ -210,13 +314,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(400, {"error": str(exc)})
                 return
             if data["provider"] == "orca_bots" and data["botId"]:
-                names, err = known_orca_names()
-                if names is None:
+                bots, err = known_orca_bots()
+                if bots is None:
                     self._json(502, {"error": err})
                     return
-                if data["botId"] not in names:
+                migrated = gui_providers.migrate_bot_id(data["botId"], bots)
+                if not migrated:
                     self._json(400, {"error": "bot is not in the Orca list"})
                     return
+                data["botId"] = migrated
             try:
                 saved = gui_settings.save(data)
             except gui_settings.SettingsError as exc:
@@ -227,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/stt-probe":
             language = body.get("language", "ko")
-            if language not in ("ko", "en"):
+            if language not in gui_settings.STT_LANGUAGES:
                 self._json(400, {"error": "stt language"})
                 return
             self._json(200, gui_virtual.probe_transcribe(language))
@@ -244,6 +350,37 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(500, {"error": str(exc), "openedPort": False})
                 return
             self._json(200, result)
+            return
+        if parsed.path == "/api/session-choice":
+            try:
+                saved = gui_onboard.select_session(self.server.onboard, body)
+            except ValueError as exc:
+                self._json(400, {"error": str(exc), "step": "session", "retryStep": "session"})
+                return
+            self._json(200, saved)
+            return
+        if parsed.path == "/api/character":
+            result = gui_onboard.select_character(self.server.onboard, body)
+            self._json(200 if result.get("ok") else 400, result)
+            return
+        if parsed.path == "/api/ask":
+            result = gui_onboard.ask_text(self.server.onboard, body.get("text", ""))
+            self._json(200 if result.get("ok") else 409, result)
+            return
+        if parsed.path == "/api/upload":
+            if body.get("action") == "write":
+                result = gui_flash.commit_upload(
+                    self.server.onboard,
+                    body,
+                    supervisor=self.server.supervisor,
+                )
+            else:
+                result = gui_onboard.dry_run_upload(
+                    self.server.onboard,
+                    body.get("confirm") is True,
+                    body.get("characterId"),
+                )
+            self._json(200 if result.get("ok") else 409, result)
             return
         if parsed.path == "/api/grok-link":
             try:
@@ -268,6 +405,7 @@ def make_server(port):
         raise SystemExit(f"refusing bind {bound[0]}")
     server.token = secrets.token_hex(16)
     server.supervisor = gui_session.Supervisor()
+    server.onboard = gui_onboard.fresh_choice()
     return server
 
 
@@ -290,6 +428,7 @@ def self_test():
     import urllib.request
 
     failures = []
+    os.environ["POTETOBOT_GROK_LIVE"] = "0"
 
     def check(cond, message):
         if not cond:
@@ -307,6 +446,11 @@ def self_test():
     frames_before = frames_bin.stat().st_mtime_ns if frames_bin.exists() else None
 
     folder = tempfile.TemporaryDirectory()
+    sys.path.insert(0, str(ROOT / "tests"))
+    from support_fake_orca import build_launcher
+
+    os.environ["ORCA_CLI_COMMAND"] = str(build_launcher(Path(folder.name), ROOT / "tests" / "fake_orca.py", "fake_orca.exe"))
+    os.environ["POTETOBOT_FAKE_SCENARIO"] = "one"
     os.environ["POTETOBOT_GUI_FILE"] = str(Path(folder.name) / "gui.json")
     gui_settings.save({"uiLanguage": "en", "sttLanguage": "ko", "provider": "orca_bots", "botId": "", "grokBotId": "", "characterId": "poteto"})
     loaded = gui_settings.load()
@@ -314,6 +458,36 @@ def self_test():
     gui_settings.save({"uiLanguage": "ko", "sttLanguage": "en", "provider": "orca_bots", "botId": "", "grokBotId": "", "characterId": "sunny"})
     loaded = gui_settings.load()
     check(loaded["uiLanguage"] == "ko" and loaded["sttLanguage"] == "en" and loaded["characterId"] == "sunny", "stt english saved")
+    check(gui_settings.STT_LANGUAGES == gui_virtual.mvp_host.STT_LANGUAGES == ("ko", "zh", "ja", "en"), "stt language set")
+    check(gui_settings.UI_LANGUAGES == ("ko", "en"), "screen language set")
+    gui_settings.save({"uiLanguage": "en", "sttLanguage": "zh", "provider": "orca_bots", "botId": "", "grokBotId": "", "characterId": "poteto"})
+    loaded = gui_settings.load()
+    check(loaded["uiLanguage"] == "en" and loaded["sttLanguage"] == "zh", f"zh saved apart {loaded}")
+    gui_settings.save({"sttLanguage": "ja"})
+    loaded = gui_settings.load()
+    check(loaded["uiLanguage"] == "en" and loaded["sttLanguage"] == "ja", f"ja kept screen {loaded}")
+    restart = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import gui_settings; d=gui_settings.load(); raise SystemExit(0 if d.get('uiLanguage')=='en' and d.get('sttLanguage')=='ja' else 1)",
+        ],
+        cwd=str(ROOT),
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)},
+        capture_output=True,
+        text=True,
+    )
+    check(restart.returncode == 0, f"restart load {restart.returncode} {restart.stderr}")
+    try:
+        gui_settings.normalize({"uiLanguage": "zh", "sttLanguage": "ja", "provider": "orca_bots", "botId": "", "grokBotId": "", "characterId": "poteto"})
+        check(False, "screen language accepted zh")
+    except ValueError as exc:
+        check(str(exc) == "ui language", f"screen rejection {exc}")
+    try:
+        gui_settings.normalize({"uiLanguage": "en", "sttLanguage": "fr", "provider": "orca_bots", "botId": "", "grokBotId": "", "characterId": "poteto"})
+        check(False, "stt accepted fr")
+    except ValueError as exc:
+        check(str(exc) == "stt language", f"stt rejection {exc}")
     check(gui_settings.settings_path().name != "destination.json", "settings file name")
     stored_path = gui_settings.settings_path()
     stored_path.write_text(
@@ -353,25 +527,60 @@ def self_test():
 
     ko = gui_virtual.probe_transcribe("ko")
     en = gui_virtual.probe_transcribe("en")
-    check(ko["language"] == "ko" and ko["fp16"] is False and ko["temperature"] == 0, f"ko kwargs {ko}")
+    zh = gui_virtual.probe_transcribe("zh")
+    ja = gui_virtual.probe_transcribe("ja")
+    check(ko["language"] == "ko" and ko["fp16"] is False and ko["temperature"] == 0 and ko["text"] == "가상", f"ko kwargs {ko}")
     check(en["language"] == "en" and en["text"] == "virtual" and en["weightsLoaded"] is False, f"en kwargs {en}")
+    check(zh["language"] == "zh" and zh["fp16"] is False and zh["temperature"] == 0 and zh["text"] == "你好" and zh["weightsLoaded"] is False, f"zh kwargs {zh}")
+    check(ja["language"] == "ja" and ja["fp16"] is False and ja["temperature"] == 0 and ja["text"] == "こんにちは" and ja["weightsLoaded"] is False, f"ja kwargs {ja}")
     default_model = gui_virtual.ProbeModel()
     gui_virtual.mvp_host.transcribe(b"\x00\x10" * 8, model=default_model)
     check(default_model.kwargs.get("language") == "ko", "omitted language stays ko")
+    rejected_model = gui_virtual.ProbeModel()
+    try:
+        gui_virtual.mvp_host.transcribe(b"\x00\x10" * 8, language="fr", model=rejected_model)
+        check(False, "fr was transcribed")
+    except ValueError as exc:
+        check(str(exc) == "stt language", f"fr rejection {exc}")
+    check(rejected_model.kwargs is None, f"fr fallback {rejected_model.kwargs}")
 
     catalog = gui_characters.catalog()
+    for row in catalog["characters"]:
+        ident = row["id"]
+        check(row["uploadable"] == ("error" not in gui_packs.read_approved(ident)), f"{ident} catalog install approval")
     by_id = {item["id"]: item for item in catalog["characters"]}
     poteto = {state["id"]: state for state in by_id["poteto"]["states"]}
     sunny = {state["id"]: state for state in by_id["sunny"]["states"]}
     check(poteto["listening"]["boardFrames"] == 2 and poteto["listening"]["boardCompatible"], "poteto listening")
     check(poteto["thinking"]["boardFrames"] == 2, "poteto thinking")
-    check(poteto["smile"]["boardFrames"] == 0 and poteto["smile"]["assetFrames"], "poteto smile preview only")
-    check(poteto["emphasis"]["boardFrames"] == 0 and poteto["emphasis"]["assetFrames"], "poteto emphasis preview only")
+    check(poteto["smile"]["boardFrames"] == 5 and poteto["smile"]["assetFrames"], "poteto smile packed")
+    check(poteto["emphasis"]["boardFrames"] == 3 and poteto["emphasis"]["assetFrames"], "poteto emphasis packed")
     check(poteto["idle"]["boardFrames"] == 3 and poteto["speaking"]["boardFrames"] == 4, "poteto idle speaking")
     check(poteto["tilt"]["boardFrames"] == 4 and poteto["breath"]["boardFrames"] == 1, "poteto tilt breath")
-    check(sunny["smile"]["boardFrames"] == 1 and sunny["idle"]["boardFrames"] == 2, "sunny packed")
-    check(sunny["tilt"]["boardFrames"] == 0 and sunny["breath"]["boardFrames"] == 0, "sunny tilt breath off")
-    check(poteto["happy"]["boardFrames"] == 0 and sunny["wink"]["boardFrames"] == 0, "unpacked names")
+    check(by_id["sunny"]["onBoard"] is False and sunny["idle"]["boardFrames"] == 0 and sunny["smile"]["boardFrames"] == 0, "sunny stays off the selected table")
+    check(len(sunny["tilt"]["assetFrames"]) >= 3, "sunny upload pack")
+    check(len(sunny["listening"]["assetFrames"]) >= 3 and len(sunny["thinking"]["assetFrames"]) >= 3, "sunny transitions")
+    check(poteto["happy"]["boardFrames"] == 0, "unpacked names")
+    grok_row = by_id.get("grok")
+    check(grok_row is not None and grok_row["onBoard"] is False, "grok upload pack")
+    if grok_row is not None:
+        grok_states = {state["id"]: state for state in grok_row["states"]}
+        for name in ("idle", "listening", "thinking", "tilt", "speaking"):
+            check(name in grok_states and len(grok_states[name]["assetFrames"]) >= 3 and grok_states[name]["boardFrames"] == 0, f"grok {name}")
+    a1 = by_id.get("A1")
+    check(a1 is not None and a1["previewKind"] == "avatar" and "Lovecast" in a1.get("notice", ""), "A1 upload pack")
+    if a1 is not None:
+        a1_states = {state["id"]: state for state in a1["states"]}
+        for name in ("idle", "listening", "thinking", "tilt", "speaking"):
+            check(name in a1_states and len(a1_states[name]["assetFrames"]) >= 3, f"A1 {name}")
+    for stem in ("B1", "I1", "E1", "R3", "T1"):
+        row = by_id.get(stem)
+        check(row is not None and row["uploadable"] is False and row["previewKind"] == "avatar" and "Lovecast" in row.get("notice", ""), f"{stem} preview")
+        if row is not None:
+            states = {state["id"]: state for state in row["states"]}
+            for name in ("idle", "listening", "thinking", "tilt", "speaking"):
+                check(name in states and len(states[name]["assetFrames"]) >= 3, f"{stem} {name}")
+    check(sum(1 for item in catalog["characters"] if item["id"] == "A1") == 1, "A1 listed once")
     preview = gui_characters.ASSETS / by_id["poteto"]["preview"]
     check(preview.is_file(), "poteto preview file")
     check("mint" in by_id, f"mint missing {sorted(by_id)}")
@@ -384,7 +593,7 @@ def self_test():
 
     listed = gui_providers.list_orca_bots()
     names = {bot["name"] for bot in listed["bots"]}
-    check(listed["ok"] and "Poteto" in names and "It'sMe" in names, f"orca list {listed.get('error')} {sorted(names)}")
+    check(listed["ok"] and names == {"Poteto", "Sunny"}, f"orca list {listed.get('error')} {sorted(names)}")
     narrowed = gui_providers.list_orca_bots("Poteto")
     check(narrowed["ok"] and {bot["name"] for bot in narrowed["bots"]} == {"Poteto"}, "orca search")
     grok = gui_providers.grok_status()
@@ -409,12 +618,23 @@ def self_test():
     os.environ.pop("POTETOBOT_PORT", None)
     spoken = gui_virtual.run_virtual("speak", "en")
     erred = gui_virtual.run_virtual("error", "ko")
+    spoken_zh = gui_virtual.run_virtual("speak", "zh")
+    spoken_ja = gui_virtual.run_virtual("speak", "ja")
     check(spoken["openedPort"] is False and spoken["sentToProvider"] is False and spoken["ask"] == "local_stub", "speak isolation")
     check(spoken["transcriptLanguage"] == "en" and spoken["samples"] == 2, f"speak language {spoken}")
     check(any("prepare" in line for line in spoken["cues"]) and any("speak virtual" in line for line in spoken["cues"]), f"speak cues {spoken['cues']}")
     check(spoken["ok"] == 1 and spoken["errors"] == 0, f"speak counts {spoken['ok']} {spoken['errors']}")
     check(erred["openedPort"] is False and any(line.endswith("error") for line in erred["cues"]), f"error cues {erred['cues']}")
     check(not any("speak" in line for line in erred["cues"]) and erred["errors"] >= 1, f"error session {erred}")
+    check(spoken_zh["transcriptLanguage"] == "zh" and spoken_zh["fp16"] is False and spoken_zh["openedPort"] is False, f"zh virtual {spoken_zh}")
+    check(any(line.endswith("speak 你好") for line in spoken_zh["cues"]) and "\ufffd" not in "\n".join(spoken_zh["cues"]), f"zh bubble {spoken_zh['cues']}")
+    check(spoken_ja["transcriptLanguage"] == "ja" and spoken_ja["fp16"] is False and spoken_ja["openedPort"] is False, f"ja virtual {spoken_ja}")
+    check(any(line.endswith("speak こんにちは") for line in spoken_ja["cues"]) and "\ufffd" not in "\n".join(spoken_ja["cues"]), f"ja bubble {spoken_ja['cues']}")
+    try:
+        gui_virtual.run_virtual("speak", "fr")
+        check(False, "virtual fr fell back")
+    except ValueError as exc:
+        check(str(exc) == "stt language", f"virtual fr {exc}")
 
     server = make_server(0)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -445,6 +665,9 @@ def self_test():
 
     status, content_type, raw = request("GET", "/")
     check(status == 200 and b"ui-language" in raw and server.token.encode("ascii") in raw and b"__POTETOBOT_TOKEN__" not in raw, "page token")
+    check(b'id="stt-language"' in raw and "中文".encode("utf-8") in raw and "日本語".encode("utf-8") in raw, "recognition choices")
+    ui_select = raw.split(b'id="ui-language"', 1)[1].split(b"</select>", 1)[0]
+    check(b'value="zh"' not in ui_select and b'value="ja"' not in ui_select, "screen list stayed ko en")
     status, content_type, raw = request("GET", "/frames/poteto/idle/f00.png")
     check(status == 200 and content_type.startswith("image/png") and raw[:8] == b"\x89PNG\r\n\x1a\n", "preview bytes")
     status, _content_type, raw = request("GET", "/frames/../mvp_host.py")
@@ -461,7 +684,11 @@ def self_test():
         "characterId": "poteto",
     })
     saved = json.loads(raw.decode("utf-8"))
-    check(status == 200 and saved["botId"] == "Poteto" and saved["sttLanguage"] == "en" and saved["uiLanguage"] == "en", f"http save {saved}")
+    bots, bot_err = known_orca_bots()
+    poteto_ids = [bot["id"] for bot in (bots or []) if bot.get("name") == "Poteto" and bot.get("id")]
+    check(bot_err == "" and len(poteto_ids) == 1, f"poteto id {bot_err} {poteto_ids}")
+    check(status == 200 and saved["botId"] == poteto_ids[0] and saved["sttLanguage"] == "en" and saved["uiLanguage"] == "en", f"http save {saved}")
+    check("chatId" not in saved, f"chat id stored {saved}")
     gui_file = Path(os.environ["POTETOBOT_GUI_FILE"])
     before_save = gui_file.read_bytes()
     status, _ctype, raw = request("POST", "/api/settings", {
@@ -495,6 +722,51 @@ def self_test():
     })
     rejected = json.loads(raw.decode("utf-8"))
     check(status == 400 and "Orca" in rejected.get("error", ""), f"fake orca bot {status} {rejected}")
+    kept_bytes = gui_file.read_bytes()
+    status, _ctype, raw = request("POST", "/api/settings", {
+        "uiLanguage": "zh",
+        "sttLanguage": "ja",
+        "provider": "orca_bots",
+        "botId": "",
+        "grokBotId": "",
+        "characterId": "poteto",
+    })
+    rejected = json.loads(raw.decode("utf-8"))
+    check(status == 400 and rejected.get("error") == "ui language", f"http screen {status} {rejected}")
+    check(gui_file.read_bytes() == kept_bytes, "rejected screen language wrote settings")
+    status, _ctype, raw = request("POST", "/api/settings", {
+        "uiLanguage": "en",
+        "sttLanguage": "zh",
+        "provider": "orca_bots",
+        "botId": "",
+        "grokBotId": "",
+        "characterId": "poteto",
+    })
+    saved_zh = json.loads(raw.decode("utf-8"))
+    check(status == 200 and saved_zh["uiLanguage"] == "en" and saved_zh["sttLanguage"] == "zh", f"http zh {status} {saved_zh}")
+    status, _ctype, raw = request("GET", "/api/settings")
+    reloaded = json.loads(raw.decode("utf-8"))
+    check(reloaded["uiLanguage"] == "en" and reloaded["sttLanguage"] == "zh", f"http reload {reloaded}")
+    status, _ctype, raw = request("POST", "/api/stt-probe", {"language": "zh"})
+    probed_zh = json.loads(raw.decode("utf-8"))
+    check(status == 200 and probed_zh["language"] == "zh" and probed_zh["text"] == "你好" and probed_zh["fp16"] is False and probed_zh["temperature"] == 0, f"http zh probe {probed_zh}")
+    status, _ctype, raw = request("POST", "/api/stt-probe", {"language": "fr"})
+    rejected = json.loads(raw.decode("utf-8"))
+    check(status == 400 and rejected.get("error") == "stt language", f"http fr probe {status} {rejected}")
+    status, _ctype, raw = request("POST", "/api/virtual", {"mode": "speak"})
+    virtual_zh = json.loads(raw.decode("utf-8"))
+    check(status == 200 and virtual_zh.get("transcriptLanguage") == "zh" and virtual_zh.get("openedPort") is False, f"http virtual {virtual_zh}")
+    check(any(str(line).endswith("speak 你好") for line in virtual_zh.get("cues") or []), f"http zh bubble {virtual_zh.get('cues')}")
+    status, _ctype, raw = request("POST", "/api/session/start", {
+        "port": "VIRTUAL",
+        "provider": "orca_bots",
+        "botId": "Poteto",
+        "grokBotId": "",
+        "sttLanguage": "fr",
+    })
+    rejected = json.loads(raw.decode("utf-8"))
+    check(status == 400 and rejected.get("error") == "stt language", f"http fr session {status} {rejected}")
+    check(server.supervisor.proc is None, "fr session started")
     status, _content_type, raw = request("GET", "/frames/mint/idle/f00.png")
     check(status == 200 and raw[:8] == b"\x89PNG\r\n\x1a\n", "mint preview bytes")
     status, _ctype, raw = request("GET", "/api/bots?provider=grok_bot")

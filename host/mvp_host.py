@@ -5,14 +5,20 @@ write CUE for that utterance id when the request id arrives, then CUE
 speak with that answer. A bad utterance cues error and the next good
 utterance still runs. While Whisper or the request blocks, a reader on
 the same handle keeps draining RX into at most 16 utterances, each at
-most 6.0 seconds. Past that cap the utterance is busy: its PCM is not
+most 60.0 seconds. Past that cap the utterance is busy: its PCM is not
 kept, an error cue is written for its id, and the next utterance still
 runs. Serial opens POTETOBOT_PORT only when --inject is absent, and that
-path does not launch the face simulator.
+path does not launch the face simulator. After a successful speak, one
+tagged idle cue follows when that speaking loop has run once. The loop
+length is the packed speaking frame count divided by the fps in schedule.c.
+A newer KEY3 utterance drops the pending idle. Failures still cue error
+only. sim and aud link only under host/build-idle.
 """
 
+import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -25,18 +31,22 @@ from aud_frame import CHUNK, MAX_BYTES, AudError, assemble
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "host" / "build"
-AUD = BUILD / "aud_format.exe"
+IDLE_BUILD = ROOT / "host" / "build-idle"
+AUD = IDLE_BUILD / "aud_format.exe"
 ASK = BUILD / "ask_main.exe"
-SIM = BUILD / "sim_companion.exe"
+SIM = IDLE_BUILD / "sim_companion.exe"
 MATCH = BUILD / "test_channel.exe"
 
-AUD_BUILD = r"cl /nologo /O2 /std:c11 /I firmware\main /Fe:host\build\aud_format.exe host\aud_format.c firmware\main\companion.c"
+AUD_BUILD = r"cl /nologo /O2 /std:c11 /I firmware\main /Fo:host\build-idle\ /Fe:host\build-idle\aud_format.exe host\aud_format.c firmware\main\companion.c"
 ASK_BUILD = r"cl /nologo /O2 /std:c11 /I firmware\main /I host /Fe:host\build\ask_main.exe host\ask_main.c host\channel.c host\destination.c"
-SIM_BUILD = r"cl /nologo /O2 /std:c11 /I firmware\main /I host /Fe:host\build\sim_companion.exe host\sim_companion.c host\channel.c host\destination.c firmware\main\companion.c firmware\main\schedule.c firmware\main\frame_table.c"
+SIM_BUILD = r"cl /nologo /O2 /std:c11 /I firmware\main /I host /Fo:host\build-idle\ /Fe:host\build-idle\sim_companion.exe host\sim_companion.c host\channel.c host\destination.c firmware\main\companion.c firmware\main\schedule.c firmware\main\frame_table.c"
 MATCH_BUILD = r"cl /nologo /O2 /std:c11 /I firmware\main /I host /Fe:host\build\test_channel.exe host\test_channel.c host\channel.c host\destination.c"
 
 MAX_LINE = 2048
-MAX_UTT_LINES = 400
+# 3000 data frames, one cut line, and one end line.
+MAX_UTT_LINES = 3002
+# Idle gap after accepted AUD progress, not a cap on the whole hold.
+# Boot logs and other console lines do not open or refresh it.
 UTT_WAIT_S = 8.0
 MAX_QUEUED_UTTERANCES = 16
 face_runs = 0
@@ -82,6 +92,8 @@ def compile_prefix():
 
 
 def run_compile(command):
+    BUILD.mkdir(parents=True, exist_ok=True)
+    IDLE_BUILD.mkdir(parents=True, exist_ok=True)
     built = subprocess.run(compile_prefix() + command, cwd=ROOT, capture_output=True, check=False, shell=True)
     if built.returncode != 0:
         sys.stderr.write(built.stdout.decode("utf-8", "replace"))
@@ -159,26 +171,139 @@ class Bind:
         return True
 
 
-STT_LANGUAGES = ("ko", "en")
+STT_LANGUAGES = ("ko", "zh", "ja", "en")
 
 
 def whisper_kwargs(language):
-    """Arguments for Whisper transcribe. Korean stays the default."""
-    chosen = language if language in STT_LANGUAGES else "ko"
-    return {"language": chosen, "fp16": False, "temperature": 0}
+    """Arguments for Whisper transcribe.
+
+    Korean is the default only when the caller omits the language.
+    An explicit language is passed through. It is not replaced.
+    """
+    if language not in STT_LANGUAGES:
+        raise ValueError("stt language")
+    return {"language": language, "fp16": False, "temperature": 0}
 
 
-def transcribe(pcm, language="ko", model=None):
+REPEAT_LIMIT = 8
+
+
+def repeat_run(text):
+    """Longest consecutive token or character-phrase run. No reference text."""
+    tokens = [tok for tok in str(text).split() if tok]
+    if not tokens:
+        return 0
+    best = 1
+    run = 1
+    for index in range(1, len(tokens)):
+        if tokens[index] == tokens[index - 1]:
+            run += 1
+            best = max(best, run)
+        else:
+            run = 1
+    squashed = "".join(tokens)
+    size_limit = min(12, len(squashed) // 2)
+    for size in range(2, size_limit + 1):
+        index = 0
+        while index + size * 2 <= len(squashed):
+            phrase = squashed[index : index + size]
+            count = 1
+            cursor = index + size
+            while cursor + size <= len(squashed) and squashed[cursor : cursor + size] == phrase:
+                count += 1
+                cursor += size
+            if count > best:
+                best = count
+            index = cursor if count > 1 else index + 1
+    return best
+
+
+def meter_pcm(pcm):
+    """Levels only. The samples themselves are not returned or logged."""
+    if not isinstance(pcm, (bytes, bytearray)) or len(pcm) == 0:
+        return {"fault": "stt-empty", "peak": 0.0, "rms": 0.0, "seconds": 0.0, "clipped": 0.0}
+    if len(pcm) % 2:
+        return {"fault": "stt-odd", "peak": 0.0, "rms": 0.0, "seconds": 0.0, "clipped": 0.0}
+    count = len(pcm) // 2
+    peak = 0
+    squares = 0
+    clipped = 0
+    for index in range(0, len(pcm), 2):
+        sample = int.from_bytes(pcm[index : index + 2], "little", signed=True)
+        magnitude = sample if sample >= 0 else -sample
+        if magnitude > peak:
+            peak = magnitude
+        if magnitude >= 32760:
+            clipped += 1
+        squares += sample * sample
+    peak_f = peak / 32768.0
+    rms = (squares / count) ** 0.5 / 32768.0
+    seconds = count / 16000.0
+    ratio = clipped / count
+    fault = ""
+    if seconds < 0.35:
+        fault = "stt-short"
+    elif ratio >= 0.01:
+        fault = "stt-clipped"
+    elif peak_f < 0.005:
+        fault = "stt-silent"
+    elif peak_f < 0.02:
+        fault = "stt-quiet"
+    return {
+        "fault": fault,
+        "peak": round(peak_f, 4),
+        "rms": round(rms, 4),
+        "seconds": round(seconds, 3),
+        "clipped": round(ratio, 4),
+    }
+
+
+def hear(pcm, language="ko", model=None):
+    """Same 16 kHz s16le scale as transcribe. An empty result names the meter cause.
+
+    A full base pass keeps the installed conditioning default. One extra pass
+    with condition_on_previous_text false runs only after a run of at least
+    REPEAT_LIMIT. If that retry still repeats or is empty, the first text
+    stays in diagnostic and the accepted text is empty.
+    """
+    meter = meter_pcm(pcm)
+    meter["diagnostic"] = ""
+    meter["repeatRetry"] = ""
+    if meter["fault"] in ("stt-empty", "stt-odd"):
+        meter["text"] = ""
+        return meter
     import numpy
 
-    samples = numpy.frombuffer(pcm, dtype="<i2").astype("float32") / 32768.0
+    samples = numpy.frombuffer(bytes(pcm), dtype="<i2").astype("float32") / 32768.0
     kwargs = whisper_kwargs(language)
     if model is None:
         import whisper
 
         model = whisper.load_model("base", device="cpu")
     result = model.transcribe(samples, **kwargs)
-    return str(result.get("text", "")).strip()
+    text = str(result.get("text", "")).strip()
+    if repeat_run(text) >= REPEAT_LIMIT:
+        retry_kwargs = dict(kwargs)
+        retry_kwargs["condition_on_previous_text"] = False
+        retry = model.transcribe(samples, **retry_kwargs)
+        retry_text = str(retry.get("text", "")).strip()
+        meter["repeatRetry"] = "once"
+        if retry_text and repeat_run(retry_text) < REPEAT_LIMIT:
+            text = retry_text
+        else:
+            meter["diagnostic"] = text
+            meter["fault"] = "stt-repeat"
+            text = ""
+    if text:
+        meter["fault"] = ""
+    elif meter.get("fault") != "stt-repeat" and not meter["fault"]:
+        meter["fault"] = "stt-unheard"
+    meter["text"] = text
+    return meter
+
+
+def transcribe(pcm, language="ko", model=None):
+    return hear(pcm, language=language, model=model)["text"]
 
 
 class InjectLink:
@@ -280,12 +405,84 @@ def aud_mark(line):
     return parts[3]
 
 
+def aud_receipt(lines):
+    """Frame and end-boundary counts. The hex payload is not kept."""
+    frames = 0
+    received = 0
+    expect = 0
+    end_seen = False
+    end_bytes = None
+    end_count = None
+    gap = False
+    drop = ""
+    truncated = False
+    cut = False
+    saw = False
+    allowed = {"codec", "closed", "empty", "overflow", "odd", "queue", "repress"}
+    for raw in lines or []:
+        line = str(raw).strip()
+        if not line.startswith("AUD v1 "):
+            continue
+        saw = True
+        parts = line.split(" ")
+        mark = parts[3] if len(parts) > 3 else ""
+        if mark == "drop":
+            drop = parts[4] if len(parts) > 4 and parts[4] in allowed else ""
+            truncated = True
+            break
+        if mark == "cut":
+            cut = True
+            continue
+        if mark == "end":
+            end_seen = True
+            try:
+                end_bytes = int(parts[4])
+                end_count = int(parts[5])
+            except (ValueError, IndexError):
+                gap = True
+                truncated = True
+                break
+            if end_bytes != received or end_count != frames:
+                gap = True
+                truncated = True
+            break
+        try:
+            seq = int(mark)
+            length = int(parts[4])
+        except (ValueError, IndexError):
+            gap = True
+            continue
+        if seq != expect or length <= 0:
+            gap = True
+        frames += 1
+        if length > 0:
+            received += length
+        expect = seq + 1
+    if saw and not end_seen and not drop:
+        truncated = True
+    contiguous = bool(end_seen and not gap and not truncated and not drop and end_bytes == received and end_count == frames)
+    return {
+        "frames": frames,
+        "receivedBytes": received,
+        "endBytes": end_bytes,
+        "endCount": end_count,
+        "endSeen": end_seen,
+        "contiguous": contiguous,
+        "gap": gap,
+        "truncated": truncated,
+        "cut": cut,
+        "drop": drop,
+    }
+
+
 def drain_same(reader, utt, started, wait_s, line):
+    del started
     if aud_mark(line) in ("end", "drop"):
         return
+    last = time.monotonic()
     while True:
         try:
-            nxt = reader.readline(started + wait_s, wait_s)
+            nxt = reader.readline(last + wait_s, wait_s)
         except (LineTooLong, ReadTimeout, SerialReadError):
             return
         if nxt is None:
@@ -295,50 +492,87 @@ def drain_same(reader, utt, started, wait_s, line):
         if aud_utt(nxt) != utt:
             reader.unread(nxt)
             return
-        if aud_mark(nxt) in ("end", "drop"):
+        last = time.monotonic()
+        if aud_mark(nxt) in ("end", "drop", "cut"):
             return
 
 
-def next_pcm(reader, wait_s=UTT_WAIT_S):
+def wire_timing(reader):
+    """Host-side stamps. releaseToEnd exists only after a KEY3 release line."""
+    timing = getattr(reader, "timing", None) or {}
+
+    def span(start, end):
+        if start not in timing or end not in timing:
+            return None
+        return round(timing[end] - timing[start], 6)
+
+    return {
+        "firstToEnd": span("first", "end"),
+        "releaseToEnd": span("release", "end"),
+        "wireBytes": timing.get("wireBytes", 0),
+        "releaseSeen": "release" in timing,
+    }
+
+
+def next_pcm(reader, wait_s=UTT_WAIT_S, on_start=None):
     lines = []
     utt = None
     started = None
+    last = None
     started_utt = False
+    reader.receipt = aud_receipt(lines)
+    reader.timing = {"wireBytes": 0}
+
+    def finish(event):
+        reader.receipt = aud_receipt(lines)
+        return event
+
     while True:
-        limit = None if started is None else started + wait_s
+        limit = None if last is None else last + wait_s
         try:
             line = reader.readline(limit, wait_s)
         except LineTooLong:
-            return ("error", utt, "length")
+            return finish(("error", utt, "length"))
         except ReadTimeout:
-            return ("error", utt, "timeout")
+            return finish(("error", utt, "timeout"))
         except SerialReadError:
             if lines or started_utt:
-                return ("error", utt, "read")
+                return finish(("error", utt, "read"))
             raise
         if line is None:
             if lines or started_utt:
-                return ("error", utt, "truncated")
-            return None
+                return finish(("error", utt, "truncated"))
+            return finish(None)
+        if line.startswith("KEY3 release "):
+            reader.timing["release"] = time.monotonic()
+            continue
         if not line.startswith("AUD v1 "):
             continue
         new_utt = aud_utt(line)
         if started_utt and new_utt != utt:
             reader.unread(line)
-            return ("error", utt, "end")
+            return finish(("error", utt, "end"))
+        last = time.monotonic()
+        reader.timing["wireBytes"] += len(line) + 1
+        if "first" not in reader.timing:
+            reader.timing["first"] = last
+        if aud_mark(line) == "end":
+            reader.timing["end"] = last
         if not started_utt:
             started = time.monotonic()
             utt = new_utt
             started_utt = True
+            if on_start is not None and utt is not None:
+                on_start(utt)
         if len(lines) >= MAX_UTT_LINES:
             drain_same(reader, utt, started, wait_s, line)
-            return ("error", utt, "overflow")
+            return finish(("error", utt, "overflow"))
         lines.append(line)
         if aud_mark(line) in ("end", "drop"):
             try:
-                return ("pcm", utt, assemble(lines))
+                return finish(("pcm", utt, assemble(lines)))
             except AudError as exc:
-                return ("error", utt, str(exc))
+                return finish(("error", utt, str(exc)))
 
 
 def show_face(script):
@@ -386,17 +620,60 @@ def cue_bytes(utt, verb, text=None):
     return (head + "\n").encode("utf-8")
 
 
+def emit_line(text, stream=None):
+    """Log one line. A cp949 stream must not end the process for a character it cannot encode.
+
+    The original line stays in the caller's buffer. This writes a replacement only
+    after the strict encode has already failed, and it does not clear that buffer.
+    """
+    stream = sys.stdout if stream is None else stream
+    line = str(text)
+    if not line.endswith("\n"):
+        line += "\n"
+    try:
+        stream.write(line)
+        stream.flush()
+        return
+    except UnicodeEncodeError:
+        pass
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    data = line.encode(encoding, "backslashreplace")
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        return
+    try:
+        buffer.write(data)
+        buffer.flush()
+    except OSError:
+        return
+
+
+def survive_stdio():
+    """A redirected Windows child inherits cp949. U+899A must not end that child."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (OSError, ValueError):
+            try:
+                reconfigure(errors="backslashreplace")
+            except (OSError, ValueError):
+                pass
+
+
 def apply_cue(link, utt, verb, text=None, observe=False):
     raw = cue_bytes(utt, verb, text)
     try:
         link.write(raw)
     except SerialWriteError:
         link.states.append(("write-failed", utt, verb))
-        print(f"state write-failed {utt if utt is not None else '-'} {verb}")
+        emit_line(f"state write-failed {utt if utt is not None else '-'} {verb}")
         return False
     link.states.append((verb, utt, text or ""))
     shown = text or ""
-    print(f"state {verb} {utt if utt is not None else '-'} {shown}".rstrip())
+    emit_line(f"state {verb} {utt if utt is not None else '-'} {shown}".rstrip())
     if observe:
         if verb == "prepare":
             face_prepare(utt)
@@ -407,8 +684,108 @@ def apply_cue(link, utt, verb, text=None, observe=False):
     return True
 
 
+def speaking_cycle(schedule_text=None, frames_text=None):
+    """Return (frame_count, fps, seconds) for one poteto speaking loop.
+
+    schedule.c holds fps. The frame count is the packed loop that
+    poteto_frame_count reads for poteto speaking. The tables stay as they are.
+    """
+    if schedule_text is None:
+        schedule_text = (ROOT / "firmware" / "main" / "schedule.c").read_text(encoding="utf-8")
+    if frames_text is None:
+        frames_text = (ROOT / "firmware" / "main" / "frame_table.c").read_text(encoding="utf-8")
+    fps_match = re.search(r'\{\s*"speaking"\s*,\s*(\d+)\s*,\s*\d+\s*\}', schedule_text)
+    frame_match = re.search(r'\{\s*"poteto"\s*,\s*"speaking"\s*,\s*(\d+)\s*,', frames_text)
+    if fps_match is None or frame_match is None:
+        fail("speaking cycle")
+    fps = int(fps_match.group(1))
+    frames = int(frame_match.group(1))
+    if fps < 1 or frames < 1:
+        fail("speaking cycle")
+    return frames, fps, frames / fps
+
+
+def queue_speak_idle(link, utt, active, observe=False):
+    """Write one `CUE v1 <utt> idle` for the utterance that is still current.
+
+    Untagged idle is not written. An idle whose number is no longer the
+    active KEY3 utterance is not written. This is not an error cue.
+    """
+    if utt is None or active is None or utt != active:
+        return False
+    return apply_cue(link, utt, "idle", observe=observe)
+
+
+class SpeakIdle:
+    """One pending idle for the latest successful speak.
+
+    The due time is one speaking loop after the speak cue. A newer KEY3
+    utterance drops it. The same success polls to a single write.
+    """
+
+    def __init__(self, clock, cycle_s):
+        self.clock = clock
+        self.cycle_s = cycle_s
+        self._lock = threading.Lock()
+        self._latest = None
+        self.pending = None
+        self.due = None
+        self.fired_utt = None
+
+    def note_key3(self, utt):
+        if utt is None:
+            return
+        self._latest = utt
+        with self._lock:
+            if self.pending is not None and self.pending != utt:
+                self.pending = None
+                self.due = None
+
+    def arm(self, utt):
+        if utt is None:
+            return False
+        with self._lock:
+            if self._latest is None:
+                self._latest = utt
+            if utt != self._latest:
+                return False
+            if self.fired_utt == utt:
+                return False
+            if self.pending == utt:
+                return True
+            self.pending = utt
+            self.due = self.clock() + self.cycle_s
+            return True
+
+    def poll(self, link, observe=False):
+        with self._lock:
+            if self.pending is None or self.due is None:
+                return False
+            if self.clock() < self.due:
+                return False
+            utt = self.pending
+            self.pending = None
+            self.due = None
+            active = self._latest
+            if utt is None or active is None or utt != active or self.fired_utt == utt:
+                return False
+            self.fired_utt = utt
+            wrote = queue_speak_idle(link, utt, active, observe=observe)
+            if not wrote and self.fired_utt == utt:
+                self.fired_utt = None
+            return wrote
+
+
 def ask_stream(cmd, question, destination, on_receipt, timeout_s, ask_env=None):
     """One request, one temp directory. Concurrent sessions do not share the files."""
+    try:
+        dest_data = json.loads(Path(destination).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError):
+        dest_data = {}
+    if isinstance(dest_data, dict) and dest_data.get("provider") == "grok_bot":
+        import grok_access
+
+        return grok_access.voice_ask(question, on_receipt)
     folder = tempfile.TemporaryDirectory(prefix="potetobot-ask-")
     body = Path(folder.name) / "body.txt"
     answer = Path(folder.name) / "answer.txt"
@@ -435,6 +812,23 @@ def ask_stream(cmd, question, destination, on_receipt, timeout_s, ask_env=None):
                 break
             lines.append(raw)
 
+    def relay_raw(raw):
+        """Keep the captured child bytes. A cp949 write must not drop them or skip prepare."""
+        text = raw.decode("utf-8", "replace")
+        encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+        try:
+            text.encode(encoding, "strict")
+        except UnicodeEncodeError:
+            buffer = getattr(sys.stderr, "buffer", None)
+            if buffer is not None:
+                try:
+                    buffer.write(raw if raw.endswith(b"\n") else raw + b"\n")
+                    buffer.flush()
+                    return
+                except OSError:
+                    pass
+        emit_line(text.rstrip("\r\n"), sys.stderr)
+
     thread = threading.Thread(target=pump, daemon=True)
     thread.start()
     deadline = time.monotonic() + timeout_s
@@ -444,9 +838,10 @@ def ask_stream(cmd, question, destination, on_receipt, timeout_s, ask_env=None):
     def flush_new():
         nonlocal saw, printed
         while printed < len(lines):
-            text = lines[printed].decode("utf-8", "replace")
+            raw = lines[printed]
             printed += 1
-            sys.stderr.write(text)
+            relay_raw(raw)
+            text = raw.decode("utf-8", "replace")
             if saw is None and text.startswith("request "):
                 saw = text.split(None, 1)[1].strip()
                 on_receipt(saw)
@@ -479,19 +874,22 @@ class RxPump:
     """Read the link on one thread so a blocking transcribe or request cannot stall RX.
 
     The queue holds complete events only. Each PCM event is already capped
-    at 6.0 seconds by assemble. A full queue drops the PCM and remembers the
+    at 60.0 seconds by assemble. A full queue drops the PCM and remembers the
     utterance id as busy.
     """
 
-    def __init__(self, link, wait_s, max_queued, on_reject):
+    def __init__(self, link, wait_s, max_queued, on_reject, on_utt=None):
         self.reader = LineReader(link)
         self.wait_s = wait_s
         self.max_queued = max_queued
         self.on_reject = on_reject
+        self.on_utt = on_utt
         self.events = queue.Queue(maxsize=max_queued)
         self.busy = []
         self.lock = threading.Lock()
         self.read_error = None
+        self.pending_receipt = {}
+        self.pending_timing = {}
         self.thread = threading.Thread(target=self._run, name="poteto-rx", daemon=True)
 
     def start(self):
@@ -500,7 +898,7 @@ class RxPump:
     def _run(self):
         try:
             while True:
-                event = next_pcm(self.reader, self.wait_s)
+                event = next_pcm(self.reader, self.wait_s, on_start=self.on_utt)
                 if event is None:
                     return
                 self._keep(event)
@@ -511,8 +909,10 @@ class RxPump:
 
     def _keep(self, event):
         _kind, utt, payload = event
+        receipt = getattr(self.reader, "receipt", None) or {}
+        timing = wire_timing(self.reader)
         try:
-            self.events.put_nowait(event)
+            self.events.put_nowait((event, receipt, timing))
             return
         except queue.Full:
             pass
@@ -523,15 +923,18 @@ class RxPump:
         if self.on_reject is not None:
             self.on_reject(utt)
 
-    def take(self):
+    def take(self, on_wait=None):
         while True:
             try:
-                return self.events.get_nowait()
+                event, self.pending_receipt, self.pending_timing = self.events.get_nowait()
+                return event
             except queue.Empty:
                 pass
             with self.lock:
                 if self.busy and self.events.empty():
                     return ("error", self.busy.pop(0), "busy")
+            if on_wait is not None:
+                on_wait()
             if not self.thread.is_alive():
                 with self.lock:
                     if self.busy:
@@ -540,22 +943,44 @@ class RxPump:
             time.sleep(0.01)
 
 
-def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_timeout=120, wait_s=UTT_WAIT_S, max_queued=MAX_QUEUED_UTTERANCES, on_reject=None, should_stop=None, ask_env=None):
-    pump = RxPump(link, wait_s, max_queued, on_reject)
+def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_timeout=120, wait_s=UTT_WAIT_S, max_queued=MAX_QUEUED_UTTERANCES, on_reject=None, should_stop=None, ask_env=None, clock=None, on_capture=None, auto_send=True, send_enabled=None, on_hear=None):
+    """auto_send defaults to the existing ask path.
+
+    send_enabled, when set, is read after each transcription. The GUI session
+    uses it so a connected autoSend flag can change without a new process.
+    A false result still finishes transcription and measurement, skips
+    ask_stream, and cues idle for that utterance.
+    on_hear reports transcribing, ready, or failed. It does not choose a cue.
+    """
+    clock = time.monotonic if clock is None else clock
+    _frames, _fps, cycle_s = speaking_cycle()
+    idle = SpeakIdle(clock, cycle_s)
+    pump = RxPump(link, wait_s, max_queued, on_reject, on_utt=idle.note_key3)
     pump.start()
     ok = 0
     errors = 0
+    diagnosed = 0
     stopped = False
+
+    def allows_send():
+        if send_enabled is not None:
+            return bool(send_enabled())
+        return bool(auto_send)
+
+    def hear(phase, text=""):
+        if on_hear is not None:
+            on_hear(phase, text)
+
     while True:
         if should_stop is not None and should_stop():
             stopped = True
             break
-        event = pump.take()
+        event = pump.take(on_wait=lambda: idle.poll(link, observe=observe))
         if event is None:
             if should_stop is not None and should_stop():
                 stopped = True
             elif pump.read_error is not None:
-                print(f"link read {pump.read_error}")
+                emit_line(f"link read {pump.read_error}")
             break
         if should_stop is not None and should_stop():
             stopped = True
@@ -563,27 +988,52 @@ def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_ti
         kind, utt, payload = event
         if kind != "pcm":
             errors += 1
-            print(f"audio {payload} {utt if utt is not None else '-'}")
+            emit_line(f"audio {payload} {utt if utt is not None else '-'}")
+            hear("failed", "")
             apply_cue(link, utt, "error", observe=observe)
             continue
         pcm = payload
-        print(f"pcm_bytes {len(pcm)}")
+        receipt = pump.pending_receipt or {}
+        timing = pump.pending_timing or {}
+        emit_line(
+            "capture utt={utt} bytes={nbytes} frames={frames} cut={cut} end={end} release={release} releaseToEnd={span}".format(
+                utt=utt if utt is not None else "-",
+                nbytes=len(pcm),
+                frames=receipt.get("frames"),
+                cut=1 if receipt.get("cut") else 0,
+                end=1 if receipt.get("endSeen") else 0,
+                release=1 if timing.get("releaseSeen") else 0,
+                span="" if timing.get("releaseToEnd") is None else timing.get("releaseToEnd"),
+            )
+        )
+        if on_capture is not None:
+            on_capture(utt, pcm, receipt, timing)
+        emit_line(f"pcm_bytes {len(pcm)}")
+        hear("transcribing", "")
         try:
             question = transcribe_fn(pcm)
         except Exception as exc:
             errors += 1
-            print(f"audio transcript {exc}")
+            emit_line(f"audio transcript {exc}")
+            hear("failed", "")
             apply_cue(link, utt, "error", observe=observe)
             continue
-        print(f"transcript {question}")
+        emit_line(f"transcript {question}")
         if question == "":
             errors += 1
-            print(f"audio empty {utt}")
+            emit_line(f"audio empty {utt}")
+            hear("failed", "")
             apply_cue(link, utt, "error", observe=observe)
             continue
+        hear("ready", question)
         if should_stop is not None and should_stop():
             stopped = True
             break
+        if not allows_send():
+            diagnosed += 1
+            emit_line(f"audio nosend {utt}")
+            apply_cue(link, utt, "idle", observe=observe)
+            continue
         order = []
 
         def on_receipt(request_id, _utt=utt, _order=order):
@@ -591,7 +1041,7 @@ def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_ti
                 return
             if apply_cue(link, _utt, "prepare", observe=observe):
                 _order.append(("wait", request_id))
-                print(f"wait {request_id}")
+                emit_line(f"wait {request_id}")
 
         status, _request, answer = ask_stream(ask_cmd, question, destination, on_receipt, ask_timeout, ask_env)
         if should_stop is not None and should_stop():
@@ -599,13 +1049,13 @@ def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_ti
             break
         if status != "ok":
             errors += 1
-            print(f"audio {status} {utt}")
+            emit_line(f"audio {status} {utt}")
             apply_cue(link, utt, "error", observe=observe)
             continue
         bubble = excerpt(answer)
         if bubble == "":
             errors += 1
-            print(f"audio bubble {utt}")
+            emit_line(f"audio bubble {utt}")
             apply_cue(link, utt, "error", observe=observe)
             continue
         if not apply_cue(link, utt, "speak", bubble, observe=observe):
@@ -613,8 +1063,10 @@ def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_ti
             apply_cue(link, utt, "error", observe=observe)
             continue
         order.append(("speak", bubble))
-        print(f"answer {answer}")
-        print(f"bubble {bubble}")
+        idle.arm(utt)
+        idle.poll(link, observe=observe)
+        emit_line(f"answer {answer}")
+        emit_line(f"bubble {bubble}")
         if observe and order != [("wait", order[0][1]), ("speak", bubble)]:
             fail("cue order")
         if cue_bytes(utt, "speak", bubble) not in bytes(link.sent):
@@ -629,7 +1081,7 @@ def run_session(link, destination, ask_cmd, transcribe_fn, observe=False, ask_ti
         return ok, errors
     if pump.read_error is not None and ok == 0 and errors == 0:
         fail(f"link read {pump.read_error}")
-    if ok == 0 and errors == 0:
+    if ok == 0 and errors == 0 and diagnosed == 0:
         fail("no utterance")
     return ok, errors
 
@@ -1004,6 +1456,101 @@ def self_test():
     if time.monotonic() - started > 2 or stalled != ("error", None, "timeout"):
         fail(f"partial wait {stalled}")
     print("wait cap ok")
+
+    class ClockLink:
+        eof_on_empty = False
+        read_size = 64
+
+        def __init__(self, script, gap):
+            self.script = list(script)
+            self.gap = gap
+            self.ready = time.monotonic()
+            self.sent = bytearray()
+
+        def read(self, _n):
+            if time.monotonic() < self.ready:
+                return b""
+            if not self.script:
+                return b""
+            line = self.script.pop(0)
+            self.ready = time.monotonic() + self.gap
+            return line
+
+        def write(self, data):
+            self.sent += data
+
+        def close(self):
+            return None
+
+    release_link = ClockLink(
+        [b"KEY3 release 1\n", b"AUD v1 1 0 2 0000\nAUD v1 1 end 2 1\n"],
+        0.35,
+    )
+    release_reader = LineReader(release_link)
+    release_started = time.monotonic()
+    released = next_pcm(release_reader, 0.2)
+    if released[0] != "pcm" or released[1] != 1 or released[2] != b"\x00\x00":
+        fail(f"release before aud {released}")
+    if time.monotonic() - release_started < 0.3:
+        fail("release timer started before aud")
+    if not wire_timing(release_reader)["releaseSeen"]:
+        fail("release mark missing")
+    print("release timer ok")
+    gap_link = ClockLink(
+        [b"AUD v1 2 0 2 0102\n", b"AUD v1 2 1 2 0304\n", b"AUD v1 2 end 4 2\n"],
+        0.15,
+    )
+    gapped = next_pcm(LineReader(gap_link), 0.2)
+    if gapped != ("pcm", 2, b"\x01\x02\x03\x04"):
+        fail(f"sliding wait {gapped}")
+    print("sliding wait ok")
+    kept = b"\x01\x00" * 100000
+    kept_lines = []
+    offset = 0
+    seq = 0
+    while offset < len(kept):
+        chunk = kept[offset : offset + CHUNK]
+        kept_lines.append(f"AUD v1 3 {seq} {len(chunk)} {chunk.hex()}")
+        offset += len(chunk)
+        seq += 1
+    kept_lines.append("AUD v1 3 cut")
+    kept_lines.append(f"AUD v1 3 end {len(kept)} {seq}")
+    if assemble(kept_lines) != kept:
+        fail("60s cut prefix")
+    if len(kept) <= 192000:
+        fail("60s sample was still the 6s cap")
+    print("60s cut ok")
+    loud = b"\x00\x10" * 8000
+
+    class FakeModel:
+        def __init__(self, texts):
+            self.texts = list(texts)
+            self.calls = []
+
+        def transcribe(self, samples, **kwargs):
+            self.calls.append(dict(kwargs))
+            return {"text": self.texts.pop(0)}
+
+    if whisper_kwargs("ko") != {"language": "ko", "fp16": False, "temperature": 0}:
+        fail("whisper kwargs changed")
+    plain = FakeModel(["안녕"])
+    heard = hear(loud, model=plain)
+    if heard["text"] != "안녕" or heard["repeatRetry"] or heard["fault"] or "condition_on_previous_text" in plain.calls[0]:
+        fail(f"plain hear {heard} {plain.calls}")
+    looped = "네 " * 8
+    accepted = FakeModel([looped.strip(), "다시 말해"])
+    retried = hear(loud, model=accepted)
+    if retried["text"] != "다시 말해" or retried["repeatRetry"] != "once" or retried["fault"]:
+        fail(f"retry accept {retried}")
+    if accepted.calls[1].get("condition_on_previous_text") is not False:
+        fail("retry flag missing")
+    held = FakeModel([looped.strip(), looped.strip()])
+    blocked = hear(loud, model=held)
+    if blocked["text"] or blocked["fault"] != "stt-repeat" or blocked["repeatRetry"] != "once" or not blocked["diagnostic"]:
+        fail(f"repeat hold {blocked}")
+    if transcribe(loud, model=FakeModel(["하나"])) != "하나":
+        fail("transcribe text")
+    print("repeat guard ok")
     long_reader = LineReader(InjectLink(b"X" * 3000 + b"\nAUD v1 8 drop queue\n", read_size=64))
     if next_pcm(long_reader) != ("error", None, "length"):
         fail("long line")
@@ -1365,6 +1912,115 @@ def self_test():
         if needle not in busy_sent:
             fail(f"busy cues {busy_sent}")
     print("busy cap ok")
+
+    class PaceLink:
+        eof_on_empty = True
+        read_size = 256
+
+        def __init__(self, parts):
+            self.parts = list(parts)
+            self.sent = bytearray()
+            self.states = []
+
+        def read(self, _n):
+            if not self.parts:
+                return b""
+            delay, blob = self.parts.pop(0)
+            if delay:
+                time.sleep(delay)
+            return blob
+
+        def write(self, data):
+            self.sent += data
+
+        def close(self):
+            return None
+
+    asked = BUILD / "nosend-asked"
+    if asked.exists():
+        asked.unlink()
+    ask_stub = BUILD / "nosend_ask.py"
+    ask_stub.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(asked)!r}).write_text('x', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    spans = []
+    captures = []
+    phases = []
+
+    def timed(pcm):
+        started = time.monotonic()
+        time.sleep(0.25)
+        spans.append(time.monotonic() - started)
+        if pcm == b"\x00\x00":
+            return "fixture"
+        return ""
+
+    def keep_capture(utt, pcm, _receipt, timing):
+        captures.append({
+            "utt": utt,
+            "bytes": len(pcm),
+            "releaseToEnd": None if timing is None else timing.get("releaseToEnd"),
+        })
+
+    def note_hear(phase, text):
+        phases.append((phase, bool(text)))
+
+    pace = PaceLink([
+        (0, b"KEY3 release 1\n"),
+        (0, b"AUD v1 1 0 2 0000\n"),
+        (0.02, b"AUD v1 1 end 2 1\n"),
+    ])
+    nosend_ok, nosend_errors = run_session(
+        pace,
+        session_dest,
+        [sys.executable, str(ask_stub)],
+        timed,
+        observe=False,
+        ask_timeout=2,
+        on_capture=keep_capture,
+        auto_send=False,
+        on_hear=note_hear,
+    )
+    nosend_sent = bytes(pace.sent).decode("utf-8")
+    if nosend_ok != 0 or nosend_errors != 0 or asked.exists():
+        fail(f"nosend asked {nosend_ok} {nosend_errors} {asked.exists()}")
+    if nosend_sent != "CUE v1 1 idle\n":
+        fail(f"nosend cue {nosend_sent}")
+    if phases != [("transcribing", False), ("ready", True)]:
+        fail(f"nosend phase {phases}")
+    if len(spans) != 1 or len(captures) != 1:
+        fail(f"nosend measure {len(spans)} {len(captures)}")
+    wire = captures[0]["releaseToEnd"]
+    if wire is None or wire >= 0.1 or spans[0] < 0.2 or spans[0] - wire < 0.15:
+        fail(f"nosend times wire {wire} whisper {spans[0] if spans else None}")
+    if "text" in captures[0]:
+        fail("nosend capture kept text")
+    phases.clear()
+    fail_pace = PaceLink([
+        (0, b"KEY3 release 1\n"),
+        (0, b"AUD v1 1 0 2 0100\n"),
+        (0.02, b"AUD v1 1 end 2 1\n"),
+    ])
+    fail_ok, fail_errors = run_session(
+        fail_pace,
+        session_dest,
+        [sys.executable, str(ask_stub)],
+        timed,
+        observe=False,
+        ask_timeout=2,
+        auto_send=False,
+        on_hear=note_hear,
+    )
+    fail_sent = bytes(fail_pace.sent).decode("utf-8")
+    if fail_ok != 0 or fail_errors != 1 or asked.exists():
+        fail(f"nosend fail asked {fail_ok} {fail_errors} {asked.exists()}")
+    if fail_sent != "CUE v1 1 error\n":
+        fail(f"nosend fail cue {fail_sent}")
+    if phases != [("transcribing", False), ("failed", False)]:
+        fail(f"nosend fail phase {phases}")
+    print("nosend ok")
     print("self-test ok")
 
 

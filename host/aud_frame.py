@@ -1,13 +1,17 @@
-"""Assemble AUD v1 frames. A bad frame drops the utterance."""
+"""Assemble AUD v1 frames. A bad frame drops the utterance.
+
+A cut line keeps the bytes already joined. The matching end is still valid.
+"""
 
 import re
 
 CHUNK = 640
-MAX_BYTES = 192000
+MAX_BYTES = 1920000
 
 _DATA = re.compile(r"(\d+) (\d+) (\d+) ([0-9a-fA-F]+)\Z")
 _END = re.compile(r"(\d+) end (\d+) (\d+)\Z")
 _DROP = re.compile(r"(\d+) drop ([a-z]+)\Z")
+_CUT = re.compile(r"(\d+) cut\Z")
 
 
 class AudError(Exception):
@@ -19,6 +23,7 @@ def assemble(lines):
     expect = 0
     parts = []
     total = 0
+    cut = False
     for raw in lines:
         line = raw.strip("\r\n")
         if line == "" or not line.startswith("AUD v1 "):
@@ -27,6 +32,13 @@ def assemble(lines):
         dropped = _DROP.fullmatch(body)
         if dropped:
             raise AudError(dropped.group(2))
+        marked = _CUT.fullmatch(body)
+        if marked:
+            got_utt = int(marked.group(1))
+            if utt is None or got_utt != utt or cut:
+                raise AudError("malformed")
+            cut = True
+            continue
         ended = _END.fullmatch(body)
         if ended:
             got_utt = int(ended.group(1))

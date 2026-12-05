@@ -7,6 +7,8 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote
 
+import grok_access
+
 GROK_DOCS = {
     "bots": "https://docs.x.ai/grok-bot/bots",
     "deepLinks": "https://docs.x.ai/grok-bot/deep-links",
@@ -19,7 +21,7 @@ GROK_BOUNDARY = {
     "reachable": False,
     "listApi": False,
     "roundTrip": False,
-    "reason": "no_official_list_or_round_trip",
+    "reason": "accessibility_unarmed",
     "docs": GROK_DOCS,
     "deepLinkSends": False,
     "webhookHttp200IsAnswer": False,
@@ -36,6 +38,9 @@ GROK_BOUNDARY = {
 
 
 def orca_executable():
+    override = os.environ.get("ORCA_CLI_COMMAND", "").strip()
+    if override:
+        return override
     found = shutil.which("orca")
     if found:
         return found
@@ -78,6 +83,41 @@ def parse_orca_list(raw):
     if not isinstance(unreachable, list):
         unreachable = []
     return out, unreachable
+
+
+ITS_ME_NAMES = ("It'sMe", "잇츠미")
+
+
+def choose_bot(stored, bots):
+    """First empty run selects the top It'sMe. A saved name migrates to its id."""
+    stored = str(stored or "").strip()
+    rows = [bot for bot in bots if isinstance(bot, dict) and bot.get("id")]
+    if not stored:
+        for bot in rows:
+            if bot.get("name") in ITS_ME_NAMES:
+                return bot["id"]
+        return ""
+    for bot in rows:
+        if bot.get("id") == stored:
+            return stored
+    named = [bot for bot in rows if bot.get("name") == stored]
+    if len(named) == 1:
+        return named[0]["id"]
+    return ""
+
+
+def migrate_bot_id(stored, bots):
+    """Settings keep an id. Empty stays empty. An unknown value is rejected."""
+    stored = str(stored or "").strip()
+    if not stored:
+        return ""
+    rows = [bot for bot in bots if isinstance(bot, dict) and bot.get("id")]
+    if any(bot.get("id") == stored for bot in rows):
+        return stored
+    named = [bot for bot in rows if bot.get("name") == stored]
+    if len(named) == 1:
+        return named[0]["id"]
+    return None
 
 
 def list_orca_bots(query=""):
@@ -124,8 +164,42 @@ def list_orca_bots(query=""):
     }
 
 
+def _boundary():
+    status = dict(GROK_BOUNDARY)
+    status["docs"] = dict(GROK_DOCS)
+    status["bots"] = []
+    status["gbot"] = False
+    status["sendable"] = False
+    return status
+
+
 def grok_status():
-    return dict(GROK_BOUNDARY)
+    """Read the current Grok Bot tree. gbot is not the send path and is not required."""
+    status = _boundary()
+    report = grok_access.inspect()
+    status["reachable"] = report["reachable"]
+    status["reason"] = report["reason"]
+    status["sendable"] = report["sendable"]
+    status["bots"] = report["bots"]
+    status["focused"] = report["focused"]
+    status["listApi"] = False
+    status["roundTrip"] = False
+    status["gbot"] = False
+    return status
+
+
+def grok_round_trip(_bot_id, text):
+    """Send through the accessibility adapter. The share-link id is not an address."""
+    status = _boundary()
+    trip = grok_access.round_trip(text)
+    status.update(trip)
+    status["docs"] = dict(GROK_DOCS)
+    status["deepLinkSends"] = False
+    status["webhookHttp200IsAnswer"] = False
+    status["modelApiSubstitute"] = False
+    status["listApi"] = False
+    status["gbot"] = False
+    return status
 
 
 def grok_prompt_link(bot_id, text):

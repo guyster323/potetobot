@@ -83,20 +83,26 @@ static void begin_voice(poteto_companion *st) {
 
 static void append_voice(poteto_companion *st, const uint8_t *samples, size_t sample_len) {
     size_t room;
+    size_t take;
     if (samples == NULL || sample_len == 0 || ensure_voice(st) != 0) {
         return;
     }
-    if (st->overflow || st->voice_len >= st->voice_cap) {
+    if (st->voice_len >= st->voice_cap) {
         st->overflow = 1;
         return;
     }
     room = st->voice_cap - st->voice_len;
-    if (sample_len > room) {
+    take = sample_len > room ? room : sample_len;
+    take &= ~(size_t)1;
+    if (take == 0) {
         st->overflow = 1;
         return;
     }
-    memcpy(st->voice + st->voice_len, samples, sample_len);
-    st->voice_len += sample_len;
+    memcpy(st->voice + st->voice_len, samples, take);
+    st->voice_len += take;
+    if (take < sample_len) {
+        st->overflow = 1;
+    }
 }
 
 void poteto_companion_init(poteto_companion *st) {
@@ -217,6 +223,7 @@ int poteto_companion_cue(poteto_companion *st, const char *line) {
         }
         set_expression(st, "tilt");
         st->bubble_set = 0;
+        st->bubble_note = 0;
         return 0;
     }
     if (strncmp(body, "idle", 4) == 0) {
@@ -225,8 +232,7 @@ int poteto_companion_cue(poteto_companion *st, const char *line) {
             return -1;
         }
         set_expression(st, "idle");
-        st->bubble[0] = '\0';
-        st->bubble_set = 0;
+        st->bubble_note = 0;
         return 0;
     }
     if (strncmp(body, "error", 5) == 0) {
@@ -236,6 +242,7 @@ int poteto_companion_cue(poteto_companion *st, const char *line) {
         }
         set_expression(st, "idle");
         keep_bubble(st, "error");
+        st->bubble_note = st->bubble_set;
         return 0;
     }
     if (strncmp(body, "speak ", 6) != 0) {
@@ -243,10 +250,20 @@ int poteto_companion_cue(poteto_companion *st, const char *line) {
     }
     keep_bubble(st, body + 6);
     if (!st->bubble_set) {
+        st->bubble_note = 0;
         return -1;
     }
+    st->bubble_note = 1;
     set_expression(st, "speaking");
     return 0;
+}
+
+int poteto_companion_apply(poteto_companion *st, const char *line, int *append) {
+    int rc = poteto_companion_cue(st, line);
+    if (append != NULL) {
+        *append = (rc == 0 && st != NULL && st->bubble_note) ? 1 : 0;
+    }
+    return rc;
 }
 
 static int nibble(int value) {
@@ -303,6 +320,18 @@ int poteto_aud_chunk(unsigned utt, unsigned seq, const uint8_t *data, size_t len
     return 0;
 }
 
+int poteto_aud_cut(unsigned utt, char *line, size_t line_cap) {
+    int n;
+    if (line == NULL) {
+        return -1;
+    }
+    n = snprintf(line, line_cap, "AUD v1 %u cut\n", utt);
+    if (n < 0 || (size_t)n >= line_cap) {
+        return -1;
+    }
+    return 0;
+}
+
 int poteto_aud_end(unsigned utt, size_t total, unsigned count, char *line, size_t line_cap) {
     int n;
     if (line == NULL || total == 0 || total > POTETO_VOICE_MAX || count == 0) {
@@ -329,6 +358,140 @@ int poteto_aud_drop(unsigned utt, const char *reason, char *line, size_t line_ca
     n = snprintf(line, line_cap, "AUD v1 %u drop %s\n", utt, reason);
     if (n < 0 || (size_t)n >= line_cap) {
         return -1;
+    }
+    return 0;
+}
+
+static int uplink_put(int (*fn)(const char *line, void *ctx), void *ctx, const char *line) {
+    if (fn == NULL || line == NULL || fn(line, ctx) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void save_progress(size_t *emitted, unsigned *seq, size_t sent, unsigned count) {
+    if (emitted != NULL) {
+        *emitted = sent;
+    }
+    if (seq != NULL) {
+        *seq = count;
+    }
+}
+
+static const char *capture_fault(int overflow, int codec_open, int i2s_open, const uint8_t *voice, size_t voice_len) {
+    if (!codec_open) {
+        return "codec";
+    }
+    if (!i2s_open) {
+        return "closed";
+    }
+    if (voice == NULL || voice_len == 0) {
+        return overflow ? "overflow" : "empty";
+    }
+    if ((voice_len % 2) != 0) {
+        return "odd";
+    }
+    return NULL;
+}
+
+static int emit_drop(unsigned utt, const char *reason, int *done, const char **reason_io,
+                     size_t *emitted, unsigned *seq,
+                     int (*fn)(const char *line, void *ctx), void *ctx) {
+    char line[64];
+    if (poteto_aud_drop(utt, reason, line, sizeof(line)) != 0 || uplink_put(fn, ctx, line) != 0) {
+        return 2;
+    }
+    if (done != NULL) {
+        *done = 1;
+    }
+    if (reason_io != NULL) {
+        *reason_io = NULL;
+    }
+    if (emitted != NULL) {
+        *emitted = 0;
+    }
+    if (seq != NULL) {
+        *seq = 0;
+    }
+    return 1;
+}
+
+int poteto_uplink_finish(poteto_companion *board, unsigned utt, int codec_open, int i2s_open,
+                         const char **reason_io, size_t *emitted, unsigned *seq,
+                         int closing, int *cut_sent, int *done,
+                         int (*fn)(const char *line, void *ctx), void *ctx) {
+    char line[1600];
+    const char *reason = reason_io != NULL ? *reason_io : NULL;
+    size_t sent = emitted != NULL ? *emitted : 0;
+    unsigned count = seq != NULL ? *seq : 0;
+    size_t rem;
+
+    if (board == NULL) {
+        return -1;
+    }
+    if (done != NULL && *done) {
+        return 0;
+    }
+    if (!closing) {
+        if (board->voice == NULL) {
+            return 2;
+        }
+        while (board->voice_len >= sent + POTETO_AUD_CHUNK) {
+            if (poteto_aud_chunk(utt, count, board->voice + sent, POTETO_AUD_CHUNK, line, sizeof(line)) != 0) {
+                return -1;
+            }
+            if (uplink_put(fn, ctx, line) != 0) {
+                save_progress(emitted, seq, sent, count);
+                return 2;
+            }
+            sent += POTETO_AUD_CHUNK;
+            count++;
+        }
+        save_progress(emitted, seq, sent, count);
+        return 2;
+    }
+    if (reason == NULL) {
+        reason = capture_fault(board->overflow, codec_open, i2s_open, board->voice, board->voice_len);
+    }
+    if (reason != NULL) {
+        return emit_drop(utt, reason, done, reason_io, emitted, seq, fn, ctx);
+    }
+    rem = board->voice_len - sent;
+    while (rem > 0) {
+        size_t n = rem > POTETO_AUD_CHUNK ? POTETO_AUD_CHUNK : rem;
+        if ((n % 2) != 0) {
+            return emit_drop(utt, "odd", done, reason_io, emitted, seq, fn, ctx);
+        }
+        if (poteto_aud_chunk(utt, count, board->voice + sent, n, line, sizeof(line)) != 0) {
+            return emit_drop(utt, "overflow", done, reason_io, emitted, seq, fn, ctx);
+        }
+        if (uplink_put(fn, ctx, line) != 0) {
+            save_progress(emitted, seq, sent, count);
+            return 2;
+        }
+        sent += n;
+        count++;
+        rem -= n;
+    }
+    if (board->overflow && (cut_sent == NULL || *cut_sent == 0)) {
+        if (poteto_aud_cut(utt, line, sizeof(line)) != 0 || uplink_put(fn, ctx, line) != 0) {
+            save_progress(emitted, seq, sent, count);
+            return 2;
+        }
+        if (cut_sent != NULL) {
+            *cut_sent = 1;
+        }
+    }
+    if (poteto_aud_end(utt, board->voice_len, count, line, sizeof(line)) != 0 || uplink_put(fn, ctx, line) != 0) {
+        save_progress(emitted, seq, sent, count);
+        return 2;
+    }
+    save_progress(emitted, seq, sent, count);
+    if (done != NULL) {
+        *done = 1;
+    }
+    if (reason_io != NULL) {
+        *reason_io = NULL;
     }
     return 0;
 }

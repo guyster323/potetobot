@@ -20,8 +20,9 @@ typedef int (*poteto_key3_line_fn)(const char *line, void *ctx);
 void poteto_key3_init(void);
 
 /* One capture step, independent of the 66 ms draw.
-   While held, reads I2S in chunks of up to 2048 bytes and emits
-   POTETO_AUD_CHUNK frames. Does not draw and does not write MIC v1. */
+   While held, reads I2S in chunks of up to 2048 bytes. A short read
+   that times out is kept. Full POTETO_AUD_CHUNK frames are emitted.
+   Does not draw and does not write MIC v1. */
 void poteto_key3_service(poteto_key3_line_fn fn, void *ctx);
 
 /* Copies a pending face change. uplink_len stays 0. */

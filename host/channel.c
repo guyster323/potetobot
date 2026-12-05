@@ -496,6 +496,16 @@ int poteto_channel_match(const char *inbox_json, const char *request_id, char *a
 }
 
 #ifndef _WIN32
+int poteto_channel_resolve(const char *bot_id, const char *picked, poteto_route *out) {
+    (void)bot_id;
+    (void)picked;
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        snprintf(out->status, sizeof(out->status), "route_failed");
+    }
+    return -1;
+}
+
 int poteto_channel_ask(const char *line, char *answer, size_t answer_len) {
     (void)line;
     if (answer != NULL && answer_len > 0) {
@@ -868,25 +878,337 @@ static int chat_belongs(const char *exe, const char *bot_id, const char *from_ha
     return count == 1 ? 0 : -1;
 }
 
+static int g_sent = 0;
+static int g_consumed = 0;
+static char g_request[80];
+
+static unsigned ask_timeout_ms(void) {
+    char buf[16];
+    char *end;
+    unsigned long value;
+    DWORD n = GetEnvironmentVariableA("POTETOBOT_ASK_TIMEOUT_MS", buf, (DWORD)sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) {
+        return 120000;
+    }
+    end = NULL;
+    value = strtoul(buf, &end, 10);
+    if (end == buf || end == NULL || *end != '\0' || value < 200 || value > 120000) {
+        return 120000;
+    }
+    return (unsigned)value;
+}
+
+static int json_state_is_working(const char *json) {
+    const char *at;
+    char got[32];
+    if (json == NULL) {
+        return 0;
+    }
+    at = find_key(json, json + strlen(json), "state");
+    if (at == NULL || json_string_at(at, "state", got, sizeof(got)) != 0) {
+        return 0;
+    }
+    return strcmp(got, "working") == 0;
+}
+
+static void print_route_status(const poteto_route *route) {
+    int i;
+    fprintf(stderr, "channel status %s", route->status);
+    if (strcmp(route->status, "ambiguous") == 0) {
+        for (i = 0; i < route->count; i++) {
+            fprintf(stderr, "%s%s", i == 0 ? " " : " | ", route->titles[i]);
+        }
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+}
+
+static int fill_chat(const char *open, const char *close, const char *picked, poteto_route *route) {
+    const char *p = open + 1;
+    char key[80];
+    char id[80];
+    char title[96];
+    int closed = 0;
+    int have_id = 0;
+    id[0] = '\0';
+    title[0] = '\0';
+    while (p < close) {
+        p = skip_ws(p, close);
+        if (p >= close) {
+            break;
+        }
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p != '"') {
+            return -1;
+        }
+        if (take_string(&p, close, key, sizeof(key)) != 0) {
+            return -1;
+        }
+        p = skip_ws(p, close);
+        if (p >= close || *p != ':') {
+            return -1;
+        }
+        p = skip_ws(p + 1, close);
+        if (strcmp(key, "id") == 0 || (id[0] == '\0' && strcmp(key, "chatId") == 0)) {
+            if (take_string(&p, close, id, sizeof(id)) != 0) {
+                return -1;
+            }
+            have_id = 1;
+        } else if (strcmp(key, "title") == 0 || (title[0] == '\0' && strcmp(key, "name") == 0)) {
+            if (take_string(&p, close, title, sizeof(title)) != 0) {
+                return -1;
+            }
+        } else if (strcmp(key, "closed") == 0) {
+            if (p + 4 <= close && strncmp(p, "true", 4) == 0) {
+                closed = 1;
+                p += 4;
+            } else if (p + 5 <= close && strncmp(p, "false", 5) == 0) {
+                closed = 0;
+                p += 5;
+            } else {
+                p = skip_value(p, close);
+                if (p == NULL) {
+                    return -1;
+                }
+            }
+        } else {
+            p = skip_value(p, close);
+            if (p == NULL) {
+                return -1;
+            }
+        }
+    }
+    if (!have_id || id[0] == '\0' || safe_token(id) != 0) {
+        return 0;
+    }
+    if (closed) {
+        return 0;
+    }
+    if (picked != NULL && picked[0] != '\0' && strcmp(id, picked) == 0) {
+        route->picked_open = 1;
+    }
+    if (route->count >= POTETO_ROUTE_MAX) {
+        route->overflow = 1;
+        return 0;
+    }
+    snprintf(route->ids[route->count], sizeof(route->ids[0]), "%s", id);
+    if (title[0] == '\0') {
+        snprintf(title, sizeof(title), "%s", id);
+    }
+    snprintf(route->titles[route->count], sizeof(route->titles[0]), "%s", title);
+    route->count++;
+    return 0;
+}
+
+static int collect_open_chats(const char *json, const char *picked, poteto_route *route) {
+    const char *end;
+    const char *key;
+    const char *p;
+    const char *array_end;
+    if (json == NULL) {
+        return -1;
+    }
+    end = json + strlen(json);
+    key = find_key(json, end, "chats");
+    if (key == NULL) {
+        return -1;
+    }
+    p = key + 7;
+    while (p < end && *p != ':') {
+        p++;
+    }
+    if (p >= end || *p != ':') {
+        return -1;
+    }
+    p = skip_ws(p + 1, end);
+    if (p >= end || *p != '[') {
+        return -1;
+    }
+    array_end = match_brace(p, end, ']');
+    if (array_end == NULL) {
+        return -1;
+    }
+    p++;
+    while (p < array_end) {
+        const char *close;
+        p = skip_ws(p, array_end);
+        if (p >= array_end) {
+            break;
+        }
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        if (*p != '{') {
+            return -1;
+        }
+        close = match_brace(p, array_end, '}');
+        if (close == NULL) {
+            return -1;
+        }
+        if (fill_chat(p, close, picked, route) != 0) {
+            return -1;
+        }
+        p = close + 1;
+    }
+    return 0;
+}
+
+static int show_is_working(const char *exe, const char *chat_id, int *working) {
+    char cmdline[1024];
+    char *output;
+    *working = 0;
+    if (snprintf(cmdline, sizeof(cmdline), "\"%s\" agent show orca_session_id:%s --json", exe, chat_id) >=
+        (int)sizeof(cmdline)) {
+        return -1;
+    }
+    output = (char *)malloc(1 << 20);
+    if (output == NULL) {
+        return -1;
+    }
+    if (run_captured(cmdline, output, 1 << 20) != 0) {
+        free(output);
+        return -1;
+    }
+    *working = json_state_is_working(output);
+    free(output);
+    return 0;
+}
+
+int poteto_channel_resolve(const char *bot_id, const char *picked, poteto_route *out) {
+    char exe[MAX_PATH];
+    char cmdline[1024];
+    char *output;
+    int working = 0;
+    const char *target = NULL;
+    if (out == NULL) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    snprintf(out->status, sizeof(out->status), "route_failed");
+    if (bot_id == NULL || safe_token(bot_id) != 0 || orca_exe(exe, sizeof(exe)) != 0) {
+        return -1;
+    }
+    if (picked != NULL && picked[0] != '\0' && safe_token(picked) != 0) {
+        snprintf(out->status, sizeof(out->status), "refused");
+        return 0;
+    }
+    if (snprintf(cmdline, sizeof(cmdline), "\"%s\" bot chats --bot \"%s\" --json", exe, bot_id) >= (int)sizeof(cmdline)) {
+        return -1;
+    }
+    output = (char *)malloc(1 << 20);
+    if (output == NULL) {
+        return -1;
+    }
+    if (run_captured(cmdline, output, 1 << 20) != 0 || collect_open_chats(output, picked, out) != 0) {
+        free(output);
+        return -1;
+    }
+    free(output);
+    if (out->count == 0 && !out->overflow) {
+        snprintf(out->status, sizeof(out->status), "no_open_session");
+        return 0;
+    }
+    if (picked != NULL && picked[0] != '\0') {
+        if (!out->picked_open) {
+            snprintf(out->status, sizeof(out->status), "refused");
+            return 0;
+        }
+        target = picked;
+    } else if (out->count == 1 && !out->overflow) {
+        target = out->ids[0];
+    } else {
+        snprintf(out->status, sizeof(out->status), "ambiguous");
+        return 0;
+    }
+    if (show_is_working(exe, target, &working) != 0) {
+        return -1;
+    }
+    snprintf(out->chat_id, sizeof(out->chat_id), "%s", target);
+    if (working) {
+        snprintf(out->status, sizeof(out->status), "busy");
+        return 0;
+    }
+    snprintf(out->status, sizeof(out->status), "sendable");
+    out->sendable = 1;
+    return 0;
+}
+
+static int read_outstanding(const poteto_destination *dest, char *answer, size_t answer_len) {
+    char exe[MAX_PATH];
+    char handle[80];
+    char cmdline[1024];
+    char *output;
+    char from[160];
+    if (g_request[0] == '\0' || g_consumed) {
+        return 0;
+    }
+    if (load_handle(handle, sizeof(handle)) != 0 || orca_exe(exe, sizeof(exe)) != 0) {
+        return 0;
+    }
+    if (snprintf(cmdline, sizeof(cmdline), "\"%s\" orchestration inbox --terminal \"%s\" --limit 20 --full --json", exe,
+                 handle) >= (int)sizeof(cmdline)) {
+        return 0;
+    }
+    output = (char *)malloc(1 << 20);
+    if (output == NULL) {
+        return 0;
+    }
+    if (run_captured(cmdline, output, 1 << 20) == 0 &&
+        poteto_channel_match(output, g_request, answer, answer_len, from, sizeof(from)) == 0) {
+        if (chat_belongs(exe, dest->bot_id, from) != 0) {
+            fprintf(stderr, "channel from_handle mismatch %s\n", g_request);
+            fflush(stderr);
+            g_consumed = 1;
+            free(output);
+            return -1;
+        }
+        fprintf(stderr, "from %s\n", from);
+        fflush(stderr);
+        g_consumed = 1;
+        free(output);
+        return 1;
+    }
+    free(output);
+    return 0;
+}
+
 int poteto_channel_ask(const char *line, char *answer, size_t answer_len) {
     poteto_destination dest;
+    poteto_route route;
     char exe[MAX_PATH];
     char handle[80];
     char body_path[MAX_PATH];
     char subject[64];
-    char cmdline[2048];
+    char cmdline[4096];
     char *output;
     char request[80];
     char from[160];
+    char picked[80];
     const char *at;
-    size_t i;
     ULONGLONG deadline;
-    static int sent_once = 0;
+    DWORD picked_n;
     if (answer != NULL && answer_len > 0) {
         answer[0] = '\0';
     }
-    if (sent_once) {
-        fprintf(stderr, "channel already sent\n");
+    if (g_sent) {
+        int late = 0;
+        memset(&dest, 0, sizeof(dest));
+        if (!g_consumed && g_request[0] != '\0' && poteto_decide_submission(&dest) == 0 &&
+            strcmp(dest.provider, "orca_bots") == 0 && dest.bot_id[0] != '\0') {
+            late = read_outstanding(&dest, answer, answer_len);
+            if (late == 1) {
+                return 0;
+            }
+            if (late < 0) {
+                return -1;
+            }
+        }
+        fprintf(stderr, "channel status duplicate\n");
+        fflush(stderr);
         return -1;
     }
     if (line == NULL || line[0] == '\0' || line[0] == '\n' || line[0] == '\r' || strlen(line) > 2000) {
@@ -908,6 +1230,20 @@ int poteto_channel_ask(const char *line, char *answer, size_t answer_len) {
     if (safe_token(dest.bot_id) != 0 || orca_exe(exe, sizeof(exe)) != 0) {
         return -1;
     }
+    picked[0] = '\0';
+    picked_n = GetEnvironmentVariableA("POTETOBOT_CHAT_ID", picked, (DWORD)sizeof(picked));
+    if (picked_n >= sizeof(picked)) {
+        fprintf(stderr, "channel status refused\n");
+        fflush(stderr);
+        return -1;
+    }
+    if (poteto_channel_resolve(dest.bot_id, picked, &route) != 0 || !route.sendable) {
+        if (route.status[0] == '\0') {
+            snprintf(route.status, sizeof(route.status), "route_failed");
+        }
+        print_route_status(&route);
+        return -1;
+    }
     if (load_handle(handle, sizeof(handle)) != 0) {
         if (create_handle(handle, sizeof(handle)) != 0) {
             fprintf(stderr, "channel sender missing\n");
@@ -918,11 +1254,13 @@ int poteto_channel_ask(const char *line, char *answer, size_t answer_len) {
         return -1;
     }
     snprintf(subject, sizeof(subject), "potetobot-%08lx", (unsigned long)GetTickCount());
-    (void)i;
-    snprintf(cmdline, sizeof(cmdline),
-             "\"%s\" orchestration send --to \"bot:%s\" --chat new --type question --from \"%s\" --subject \"%s\" "
-             "--body-file \"%s\" --json",
-             exe, dest.bot_id, handle, subject, body_path);
+    if (snprintf(cmdline, sizeof(cmdline),
+                 "\"%s\" orchestration send --to \"bot:%s\" --chat \"%s\" --type question --from \"%s\" --subject \"%s\" "
+                 "--body-file \"%s\" --json",
+                 exe, dest.bot_id, route.chat_id, handle, subject, body_path) >= (int)sizeof(cmdline)) {
+        DeleteFileA(body_path);
+        return -1;
+    }
     output = (char *)malloc(1 << 20);
     if (output == NULL) {
         DeleteFileA(body_path);
@@ -934,35 +1272,54 @@ int poteto_channel_ask(const char *line, char *answer, size_t answer_len) {
         return -1;
     }
     DeleteFileA(body_path);
-    sent_once = 1;
+    g_sent = 1;
     at = find_key(output, output + strlen(output), "messageId");
     if (at == NULL || json_string_at(at, "messageId", request, sizeof(request)) != 0 || strncmp(request, "msg_", 4) != 0) {
         free(output);
         fprintf(stderr, "channel send had no request id\n");
         return -1;
     }
+    snprintf(g_request, sizeof(g_request), "%s", request);
+    g_consumed = 0;
     fprintf(stderr, "request %s\n", request);
     fflush(stderr);
-    deadline = GetTickCount64() + 120000;
+    deadline = GetTickCount64() + ask_timeout_ms();
     for (;;) {
-        snprintf(cmdline, sizeof(cmdline), "\"%s\" orchestration inbox --terminal \"%s\" --limit 20 --full --json", exe, handle);
+        ULONGLONG now;
+        if (snprintf(cmdline, sizeof(cmdline), "\"%s\" orchestration inbox --terminal \"%s\" --limit 20 --full --json", exe,
+                     handle) >= (int)sizeof(cmdline)) {
+            free(output);
+            return -1;
+        }
         if (run_captured(cmdline, output, 1 << 20) == 0 &&
             poteto_channel_match(output, request, answer, answer_len, from, sizeof(from)) == 0) {
             if (chat_belongs(exe, dest.bot_id, from) != 0) {
                 fprintf(stderr, "channel from_handle mismatch %s\n", request);
+                fflush(stderr);
+                g_consumed = 1;
                 free(output);
                 return -1;
             }
             fprintf(stderr, "from %s\n", from);
+            fflush(stderr);
+            g_consumed = 1;
             free(output);
             return 0;
         }
-        if (GetTickCount64() >= deadline) {
+        now = GetTickCount64();
+        if (now >= deadline) {
             break;
         }
-        Sleep(2000);
+        {
+            ULONGLONG remain = deadline - now;
+            DWORD nap = remain > 2000 ? 2000 : (DWORD)remain;
+            if (nap > 0) {
+                Sleep(nap);
+            }
+        }
     }
     fprintf(stderr, "timeout %s\n", request);
+    fflush(stderr);
     free(output);
     return -1;
 }

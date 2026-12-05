@@ -17,7 +17,10 @@ FRAMES = ROOT / "assets" / "frames"
 OUT_C = ROOT / "firmware" / "main" / "frame_table.c"
 OUT_BIN = ROOT / "firmware" / "main" / "frames.bin"
 
-CHARACTERS = ("poteto", "sunny")
+CHARACTERS = ("poteto", "sunny", "grok", "A1")
+FACTORY_CHARACTERS = ("poteto", "sunny")
+CORE_PACKS = frozenset({"grok", "A1"})
+CORE_STATES = ("idle", "listening", "thinking", "tilt", "speaking")
 EXPRESSIONS = (
     "idle",
     "listening",
@@ -33,9 +36,11 @@ EXPRESSIONS = (
     "dizzy",
     "wink",
 )
-# Emphasis and smile PNGs stay on disk. Their packed bytes were freed so
-# poteto listening and thinking can each keep two frames under 8388608.
+# The all-character blob still omits these. A selected poteto pack may add
+# them when free bytes cover one existing loop. They are the on-disk art,
+# not a procedural blink, and they are never scaled up from an icon.
 SKIP_LOOPS = frozenset({("poteto", "emphasis"), ("poteto", "smile")})
+EXTRA_LOOPS = frozenset({("poteto", "smile"), ("poteto", "emphasis")})
 CANVAS = 480
 BYTES_PER_PIXEL = 2
 DMA_STRIP_ROWS = 24
@@ -117,8 +122,9 @@ def enforce_budget(blob_size):
     return budget
 
 
-def frame_files(character, expression):
-    if (character, expression) in SKIP_LOOPS:
+def frame_files(character, expression, include_extra=False):
+    pair = (character, expression)
+    if pair in SKIP_LOOPS and not (include_extra and pair in EXTRA_LOOPS):
         return []
     folder = FRAMES / character / expression
     if not folder.is_dir():
@@ -127,15 +133,20 @@ def frame_files(character, expression):
     return files
 
 
-def c_string(text):
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+def expressions_for(character, include_extra):
+    del include_extra
+    if character in CORE_PACKS:
+        return list(CORE_STATES)
+    return list(EXPRESSIONS)
 
 
-def main():
+def collect_loops(characters, include_extra=False):
     loops = []
-    for character in CHARACTERS:
-        for expression in EXPRESSIONS:
-            files = frame_files(character, expression)
+    for character in characters:
+        for expression in expressions_for(character, include_extra):
+            files = frame_files(character, expression, include_extra=include_extra)
+            if character in CORE_PACKS and not files:
+                raise SystemExit(f"{character}/{expression} has no 480 frames")
             payloads = []
             rels = []
             for path in files:
@@ -144,17 +155,16 @@ def main():
                 payloads.append(payload)
                 rels.append(rel)
             loops.append((character, expression, rels, payloads))
+    return loops
 
-    # Directory, then payloads. Offsets are from the start of the blob.
-    # Header is 8 bytes: u32 magic, u16 loop count, u16 zero.
-    # Each loop is 16s character, 16s expression, u16 frame count, u16 reserved,
-    # then frame_count times (u32 offset, u32 size).
+
+def build_blob(loops):
     dir_size = 8
     for _character, _expression, rels, _payloads in loops:
         dir_size += 16 + 16 + 4 + (8 * len(rels))
     payload_offset = dir_size
     directory = bytearray()
-    directory += struct.pack("<IH", 0x31525450, len(loops))  # 'PTR1' little endian, loop count
+    directory += struct.pack("<IH", 0x31525450, len(loops))
     directory += struct.pack("<H", 0)
     cursor = payload_offset
     payload_blob = bytearray()
@@ -174,10 +184,78 @@ def main():
         if len(expression) > 15 or len(character) > 15:
             raise SystemExit(f"{character}/{expression} exceeds the 16-byte name field")
     blob = directory + payload_blob
-    budget = enforce_budget(len(blob))
-    OUT_BIN.parent.mkdir(parents=True, exist_ok=True)
-    OUT_BIN.write_bytes(blob)
+    enforce_budget(len(blob))
+    return bytes(blob)
 
+
+def directory_rows(blob):
+    if len(blob) < 8 or blob[:4] != b"PTR1":
+        raise SystemExit("frames blob magic")
+    loops = struct.unpack_from("<H", blob, 4)[0]
+    offset = 8
+    rows = []
+    for _index in range(loops):
+        if offset + 36 > len(blob):
+            raise SystemExit("frames blob directory")
+        character = blob[offset : offset + 16].split(b"\0", 1)[0].decode("ascii")
+        expression = blob[offset + 16 : offset + 32].split(b"\0", 1)[0].decode("ascii")
+        count = struct.unpack_from("<H", blob, offset + 32)[0]
+        payload = 0
+        frame = offset + 36
+        for _frame in range(count):
+            if frame + 8 > len(blob):
+                raise SystemExit("frames blob frame")
+            _data_off, data_len = struct.unpack_from("<II", blob, frame)
+            payload += data_len
+            frame += 8
+        rows.append(
+            {
+                "character": character,
+                "expression": expression,
+                "count": count,
+                "payload": payload,
+            }
+        )
+        offset = frame
+    return rows
+
+
+def fullest_loop_bytes(blob):
+    rows = directory_rows(blob)
+    if not rows:
+        raise SystemExit("frames blob has no loops")
+    return max(row["payload"] for row in rows)
+
+
+def extra_allowed(character):
+    """Smile and emphasis pack when free app bytes cover the fullest loop.
+
+    A procedural blink is rejected. The 4KB Orca icons are not enlarged into
+    this loop. Blink stays out even if a folder appears.
+    """
+    if character != "poteto":
+        return False
+    if (FRAMES / character / "blink").exists():
+        return False
+    if not frame_files(character, "smile", include_extra=True):
+        return False
+    if not frame_files(character, "emphasis", include_extra=True):
+        return False
+    plain = build_blob(collect_loops((character,), include_extra=False))
+    free = factory_app_bytes() - (FIRMWARE_RESERVE_BYTES + len(plain))
+    bar = fullest_loop_bytes(OUT_BIN.read_bytes())
+    return free >= bar
+
+
+def pack_character(character, include_extra=None):
+    if character not in CHARACTERS:
+        raise SystemExit(f"unknown character {character}")
+    if include_extra is None:
+        include_extra = extra_allowed(character)
+    return build_blob(collect_loops((character,), include_extra=include_extra))
+
+
+def write_table(loops, path):
     lines = []
     lines.append("#include <string.h>")
     lines.append("")
@@ -229,12 +307,71 @@ def main():
     lines.append("    return 0;")
     lines.append("}")
     lines.append("")
-    OUT_C.write_text("\n".join(lines), encoding="utf-8")
-    packed = sum(len(rels) for _c, _e, rels, _p in loops)
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def c_string(text):
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_loops(loops):
+    blob = build_blob(loops)
+    budget = frame_blob_budget()
+    OUT_BIN.parent.mkdir(parents=True, exist_ok=True)
+    OUT_BIN.write_bytes(blob)
+    write_table(loops, OUT_C)
+    packed = sum(len(rels) for _character, _expression, rels, _payloads in loops)
+    names = []
+    for character, _expression, _rels, _payloads in loops:
+        if character not in names:
+            names.append(character)
     print(
         f"packed {packed} frames into {OUT_BIN} ({OUT_BIN.stat().st_size} bytes), "
-        f"budget {budget} bytes"
+        f"budget {budget} bytes, characters {','.join(names)}"
     )
+    return blob
+
+
+def write_factory():
+    """Factory table: poteto and sunny, with poteto smile and emphasis omitted."""
+    return write_loops(collect_loops(FACTORY_CHARACTERS, include_extra=False))
+
+
+def write_selected(character):
+    """One character. Poteto keeps smile and emphasis; every other id stays plain."""
+    if character not in CHARACTERS:
+        raise SystemExit(f"unknown character {character}")
+    return write_loops(collect_loops((character,), include_extra=character == "poteto"))
+
+
+def write_peer_table():
+    # The peer can talk to any provisioned board, while each app embeds one pack.
+    table = ROOT / "host" / "build" / "peer_frame_table.c"
+    table.parent.mkdir(parents=True, exist_ok=True)
+    loops = []
+    for character in CHARACTERS:
+        for expression in expressions_for(character, include_extra=False):
+            paths = frame_files(character, expression, include_extra=character == "poteto")
+            relatives = [path.relative_to(FRAMES).as_posix() for path in paths]
+            loops.append((character, expression, relatives, []))
+    write_table(loops, table)
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        write_selected("poteto")
+        return 0
+    if args == ["--factory"]:
+        write_factory()
+        return 0
+    if args == ["--peer-table"]:
+        write_peer_table()
+        return 0
+    if len(args) == 2 and args[0] == "--character":
+        write_selected(args[1])
+        return 0
+    raise SystemExit("usage: gen_frames.py [--factory | --character NAME | --peer-table]")
 
 
 if __name__ == "__main__":

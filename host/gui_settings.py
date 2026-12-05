@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 UI_LANGUAGES = ("ko", "en")
-STT_LANGUAGES = ("ko", "en")
+STT_LANGUAGES = ("ko", "zh", "ja", "en")
 PROVIDERS = ("orca_bots", "grok_bot")
 
 DEFAULTS = {
