@@ -16,6 +16,14 @@ STUB = BUILD / "gui_stub_ask.py"
 _LOCK = threading.Lock()
 
 
+PROBE_TEXT = {
+    "ko": "가상",
+    "zh": "你好",
+    "ja": "こんにちは",
+    "en": "virtual",
+}
+
+
 class ProbeModel:
     def __init__(self):
         self.kwargs = None
@@ -24,9 +32,7 @@ class ProbeModel:
     def transcribe(self, samples, **kwargs):
         self.kwargs = dict(kwargs)
         self.samples = len(samples)
-        if kwargs.get("language") == "en":
-            return {"text": "virtual"}
-        return {"text": "가상"}
+        return {"text": PROBE_TEXT.get(kwargs.get("language"), "")}
 
 
 def ensure_formatter():
@@ -67,7 +73,9 @@ def probe_transcribe(language):
 def run_virtual(mode, stt_language):
     if mode not in ("speak", "error"):
         raise ValueError("mode")
-    language = stt_language if stt_language in mvp_host.STT_LANGUAGES else "ko"
+    if stt_language not in mvp_host.STT_LANGUAGES:
+        raise ValueError("stt language")
+    language = stt_language
     ensure_stub()
     folder = tempfile.TemporaryDirectory(prefix="potetobot-virtual-")
     dest = Path(folder.name) / "session-dest.json"

@@ -35,7 +35,15 @@ static const audio_codec_ctrl_if_t *s_ctrl_ptr;
 static unsigned s_seq;
 static size_t s_emitted;
 static int s_active;
+static int s_closing;
+static int s_release_note;
+static int s_cut_sent;
+static int s_done;
+static unsigned s_block_utt;
+static const char *s_block_reason;
 static int s_i2s_bad;
+static int s_codec_open;
+static int s_i2s_open;
 static const char *s_reason;
 static poteto_key3_face s_face;
 static portMUX_TYPE s_face_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -140,7 +148,16 @@ static int open_es7210(void) {
         .master_mode = false,
         .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2,
     };
-    int err;
+    esp_codec_dev_sample_info_t fs = {
+        .bits_per_sample = 16,
+        .channel = 2,
+        .channel_mask = 0,
+        .sample_rate = 16000,
+        .mclk_multiple = 0,
+    };
+    int sdp = 0;
+    int mic1 = 0;
+    int mic2 = 0;
     s_bus = POTETO_BUS_ACK;
     if (s_codec == NULL) {
         s_codec = es7210_codec_new(&cfg);
@@ -150,14 +167,34 @@ static int open_es7210(void) {
     } else if (s_codec->open == NULL || s_codec->open(s_codec, &cfg, (int)sizeof(cfg)) != ESP_CODEC_DEV_OK) {
         return -1;
     }
-    if (s_codec->enable == NULL) {
+    if (s_codec->enable == NULL || s_codec->set_fs == NULL || s_codec->set_mic_gain == NULL || s_codec->get_reg == NULL) {
         return -1;
     }
     if (s_codec->enable(s_codec, false) != ESP_CODEC_DEV_OK) {
         return -1;
     }
-    err = s_codec->enable(s_codec, true);
-    return err == ESP_CODEC_DEV_OK ? 0 : -1;
+    if (s_codec->enable(s_codec, true) != ESP_CODEC_DEV_OK) {
+        return -1;
+    }
+    /* Reg 0x11 value 0x60 is 16-bit Philips. Slave set_fs does not rewrite clock regs 0x02 or 0x07. */
+    if (s_codec->set_fs(s_codec, &fs) != ESP_CODEC_DEV_OK) {
+        return -1;
+    }
+    if (s_codec->get_reg(s_codec, 0x11, &sdp) != ESP_CODEC_DEV_OK || sdp != 0x60) {
+        return -1;
+    }
+    /* enable() selects the mics from codec->gain. That field stays 0, so the
+       +30 dB written by open() is replaced by 0 dB. Write it back afterwards. */
+    if (s_codec->set_mic_gain(s_codec, 30.0f) != ESP_CODEC_DEV_OK ||
+        s_codec->get_reg(s_codec, 0x43, &mic1) != ESP_CODEC_DEV_OK ||
+        s_codec->get_reg(s_codec, 0x44, &mic2) != ESP_CODEC_DEV_OK) {
+        return -1;
+    }
+    ESP_LOGI(TAG, "es7210 gain %02x %02x", mic1, mic2);
+    if ((mic1 & 0x1f) != 0x1a || (mic2 & 0x1f) != 0x1a) {
+        return -1;
+    }
+    return 0;
 }
 
 static const char *bus_name(poteto_bus_status status) {
@@ -200,70 +237,38 @@ void poteto_key3_init(void) {
     ESP_LOGI(TAG, "key3 gpio18 armed");
 }
 
-static int emit_line(poteto_key3_line_fn fn, void *ctx, const char *line) {
-    if (fn == NULL || line == NULL || fn(line, ctx) != 0) {
-        s_reason = "queue";
-        return -1;
-    }
-    return 0;
-}
-
-static void emit_ready(poteto_companion *board, poteto_key3_line_fn fn, void *ctx, unsigned utt) {
-    char line[1600];
-    while (s_reason == NULL && !board->overflow && board->voice != NULL &&
-           board->voice_len - s_emitted >= POTETO_AUD_CHUNK) {
-        if (poteto_aud_chunk(utt, s_seq, board->voice + s_emitted, POTETO_AUD_CHUNK, line, sizeof(line)) != 0 ||
-            emit_line(fn, ctx, line) != 0) {
-            board->overflow = 1;
-            if (s_reason == NULL) {
-                s_reason = "overflow";
-            }
-            return;
+static void pump_capture(poteto_companion *board, poteto_key3_line_fn fn, void *ctx) {
+    int rc;
+    if (s_block_utt != 0) {
+        char drop_line[64];
+        if (poteto_aud_drop(s_block_utt, s_block_reason != NULL ? s_block_reason : "repress", drop_line, sizeof(drop_line)) == 0 &&
+            fn != NULL && fn(drop_line, ctx) == 0) {
+            s_block_utt = 0;
+            s_block_reason = NULL;
         }
-        s_emitted += POTETO_AUD_CHUNK;
-        s_seq++;
     }
-}
-
-static void finish_utterance(poteto_companion *board, poteto_key3_line_fn fn, void *ctx, unsigned utt) {
-    char line[1600];
-    size_t rem;
-    const char *reason = s_reason;
-    if (!s_active) {
+    if (s_block_utt != 0 || !s_active || s_done) {
         return;
     }
-    if (reason == NULL && (board->overflow || s_i2s_bad || board->voice == NULL)) {
-        reason = board->overflow ? "overflow" : "i2s";
-    }
-    if (reason == NULL && board->voice_len == 0) {
-        reason = "empty";
-    }
-    if (reason == NULL) {
-        rem = board->voice_len - s_emitted;
-        if ((rem % 2) != 0) {
-            reason = "odd";
-        } else if (rem > 0 &&
-                   (poteto_aud_chunk(utt, s_seq, board->voice + s_emitted, rem, line, sizeof(line)) != 0 ||
-                    emit_line(fn, ctx, line) != 0)) {
-            reason = s_reason != NULL ? s_reason : "overflow";
-        } else {
-            if (rem > 0) {
-                s_seq++;
-            }
-            if (poteto_aud_end(utt, board->voice_len, s_seq, line, sizeof(line)) != 0 || emit_line(fn, ctx, line) != 0) {
-                reason = "queue";
-            }
+    if (s_release_note) {
+        char note[40];
+        int n = snprintf(note, sizeof(note), "KEY3 release %u\n", board->voice_utt);
+        if (n < 0 || fn == NULL || fn(note, ctx) != 0) {
+            return;
         }
+        s_release_note = 0;
     }
-    if (reason != NULL) {
-        if (poteto_aud_drop(utt, reason, line, sizeof(line)) == 0) {
-            (void)emit_line(fn, ctx, line);
-        }
+    rc = poteto_uplink_finish(board, board->voice_utt, s_codec_open, s_i2s_open, &s_reason, &s_emitted, &s_seq,
+                              s_closing, &s_cut_sent, &s_done, fn, ctx);
+    if (s_closing && rc != 2) {
+        s_active = 0;
+        s_closing = 0;
+        s_reason = NULL;
+        s_emitted = 0;
+        s_seq = 0;
+        s_cut_sent = 0;
+        s_done = 0;
     }
-    s_active = 0;
-    s_reason = NULL;
-    s_emitted = 0;
-    s_seq = 0;
 }
 
 static void note_face(const poteto_companion *board) {
@@ -295,12 +300,12 @@ void poteto_key3_service(poteto_key3_line_fn fn, void *ctx) {
     gpio_intr_enable(KEY3_GPIO);
     level = gpio_get_level(KEY3_GPIO);
     if (poteto_key3_edge_step(&s_edge, level, fell)) {
-        int i2s_ok = poteto_i2s_open() == 0;
-        int opened = open_es7210() == 0;
-        s_i2s_bad = !(i2s_ok && opened);
-        if (i2s_ok && opened) {
+        s_i2s_open = poteto_i2s_open() == 0;
+        s_codec_open = open_es7210() == 0;
+        s_i2s_bad = !(s_i2s_open && s_codec_open);
+        if (s_i2s_open && s_codec_open) {
             ESP_LOGI(TAG, "es7210 open");
-        } else if (!opened) {
+        } else if (!s_codec_open) {
             ESP_LOGI(TAG, "es7210 %s", bus_name(s_bus));
         } else {
             ESP_LOGI(TAG, "i2s closed");
@@ -318,25 +323,28 @@ void poteto_key3_service(poteto_key3_line_fn fn, void *ctx) {
         unsigned previous = board->voice_utt;
         changed = poteto_companion_button(board, level, chunk_len == 0 ? NULL : chunk, chunk_len, NULL, 0, &ignored);
         if (changed && strcmp(board->expression, "listening") == 0) {
-            if (s_active) {
-                s_reason = "repress";
-                finish_utterance(board, fn, ctx, previous);
+            if (s_active && s_block_utt == 0) {
+                s_block_utt = previous;
+                s_block_reason = "repress";
             }
             s_seq = 0;
             s_emitted = 0;
+            s_cut_sent = 0;
+            s_done = 0;
             s_reason = NULL;
+            s_closing = 0;
+            s_release_note = 0;
             s_active = 1;
+            note_face(board);
+        } else if (changed && strcmp(board->expression, "thinking") == 0) {
+            s_closing = 1;
+            s_release_note = 1;
             note_face(board);
         } else if (changed) {
             note_face(board);
         }
     }
-    if (level == 0 && s_active) {
-        emit_ready(board, fn, ctx, board->voice_utt);
-    }
-    if (changed && strcmp(board->expression, "thinking") == 0) {
-        finish_utterance(board, fn, ctx, board->voice_utt);
-    }
+    pump_capture(board, fn, ctx);
     if (level != 0) {
         vTaskDelay(pdMS_TO_TICKS(20));
     }

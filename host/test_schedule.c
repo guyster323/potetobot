@@ -74,15 +74,14 @@ int main(int argc, char **argv) {
     if (poteto_frame_at("nope", "idle", 0, &first) == 0) {
         return fail("unknown character was accepted");
     }
-    if (poteto_apply_line("SEL v1 sunny idle", &from_line) != 0) {
-        return fail("SEL line was rejected");
+    if (poteto_apply_line("SEL v1 sunny idle", &from_line) == 0) {
+        return fail("SEL line selected sunny from the selected table");
     }
-    if (strcmp(from_line.character, "sunny") != 0 || strcmp(from_line.path, "sunny/idle/f00.png") != 0) {
-        return fail("SEL line did not select sunny idle");
+    if (poteto_apply_line("SEL v1 grok idle", &from_line) == 0) {
+        return fail("SEL line selected grok from the selected table");
     }
     if (expect_identity("poteto", "speaking") || expect_identity("poteto", "listening") ||
-        expect_identity("poteto", "thinking") || expect_identity("sunny", "listening") ||
-        expect_identity("sunny", "thinking")) {
+        expect_identity("poteto", "thinking")) {
         return 1;
     }
     if (poteto_frame_at("poteto", "speaking", 0, &from_line) != 0 || from_line.frame_count != 4 ||
@@ -92,18 +91,6 @@ int main(int argc, char **argv) {
     if (poteto_frame_at("poteto", "speaking", (1000 / 6) * 2, &from_line) != 0 ||
         from_line.frame_index != 2 || strcmp(from_line.path, "poteto/speaking/f02.png") != 0) {
         return fail("poteto speaking did not advance to f02");
-    }
-    if (poteto_frame_at("sunny", "listening", 0, &from_line) != 0 ||
-        strcmp(from_line.path, "sunny/listening/f00.png") != 0) {
-        return fail("sunny listening frame is not packed");
-    }
-    if (poteto_frame_at("sunny", "thinking", 0, &from_line) != 0 ||
-        strcmp(from_line.path, "sunny/thinking/f00.png") != 0) {
-        return fail("sunny thinking frame is not packed");
-    }
-    if (poteto_frame_at("sunny", "speaking", (1000 / 6) * 3, &from_line) != 0 ||
-        from_line.frame_index != 3 || strcmp(from_line.path, "sunny/speaking/f03.png") != 0) {
-        return fail("sunny speaking did not advance to f03");
     }
     if (poteto_frame_at("poteto", "listening", 0, &from_line) != 0 || from_line.frame_count != 2 ||
         strcmp(from_line.path, "poteto/listening/f00.png") != 0) {
@@ -121,14 +108,15 @@ int main(int argc, char **argv) {
         strcmp(from_line.path, "poteto/thinking/f01.png") != 0) {
         return fail("poteto thinking did not advance");
     }
-    if (poteto_frame_count("poteto", "smile") != 0) {
-        return fail("poteto smile is still packed");
+    if (poteto_frame_count("poteto", "smile") != 5) {
+        return fail("poteto smile count does not match the selected image");
     }
-    if (poteto_frame_count("poteto", "emphasis") != 0) {
-        return fail("poteto emphasis returned to the factory blob");
+    if (poteto_frame_count("poteto", "emphasis") != 3) {
+        return fail("poteto emphasis count does not match the selected image");
     }
-    if (poteto_apply_line("SEL v1 poteto emphasis", &from_line) == 0) {
-        return fail("poteto emphasis was accepted");
+    if (poteto_apply_line("SEL v1 poteto emphasis", &from_line) != 0 ||
+        strcmp(from_line.path, "poteto/emphasis/f00.png") != 0) {
+        return fail("poteto emphasis was rejected");
     }
 
     snprintf(bin_path, sizeof(bin_path), "%s/firmware/main/frames.bin", root);

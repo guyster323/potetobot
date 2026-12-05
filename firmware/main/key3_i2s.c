@@ -1,6 +1,9 @@
 #include "key3_i2s.h"
 
+#include "key3_i2s_keep.h"
+
 #include "driver/i2s_std.h"
+#include "esp_err.h"
 #include "esp_log.h"
 
 /* Pins match bsp/esp32_s3_touch_amoled_2_16.h. GPIO14 and GPIO15 stay with
@@ -62,14 +65,13 @@ int poteto_i2s_open(void) {
 
 void poteto_i2s_read(uint8_t *dst, size_t cap, size_t *n) {
     size_t got = 0;
+    esp_err_t err;
     if (n != NULL) {
         *n = 0;
     }
     if (!s_open || dst == NULL || cap == 0 || n == NULL) {
         return;
     }
-    if (i2s_channel_read(s_rx, dst, cap, &got, 20) != ESP_OK) {
-        return;
-    }
-    *n = got;
+    err = i2s_channel_read(s_rx, dst, cap, &got, 20);
+    *n = poteto_i2s_kept(err == ESP_OK, err == ESP_ERR_TIMEOUT, got);
 }

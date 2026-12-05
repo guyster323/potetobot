@@ -6,117 +6,408 @@
   <meta name="potetobot-token" content="__POTETOBOT_TOKEN__">
   <title>Potetobot</title>
   <style>
-    :root { color-scheme: light; }
-    body { margin: 0; font: 16px/1.45 "Segoe UI", sans-serif; background: #f4f1ea; color: #1c1915; }
-    main { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
-    h1 { font-size: 28px; margin: 0 0 4px; }
-    h2 { font-size: 18px; margin: 28px 0 8px; }
+    :root {
+      color-scheme: light;
+      --cream: #fbf6ef;
+      --ink: #2a241c;
+      --muted: #62574c;
+      --sage: #e4f0e1;
+      --sage-edge: #c5d9c0;
+      --peach: #f4b183;
+      --peach-deep: #bf6b38;
+      --peach-wash: #fde7d6;
+      --lilac: #f3e8f8;
+      --lilac-edge: #dccfeb;
+      --card: #fffaf5;
+      --line: #e6d8c8;
+      --focus: #a84e24;
+      --ok-bg: #cfe5cb;
+      --ok-ink: #1b4a27;
+      --danger-bg: #f8d7d4;
+      --danger-ink: #6b2a24;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font: 16px/1.45 "Segoe UI", "Malgun Gothic", sans-serif;
+      background: radial-gradient(900px 400px at 12% 0%, #fffaf3, transparent 65%), var(--cream);
+      color: var(--ink);
+    }
+    main { max-width: 1060px; margin: 0 auto; padding: 36px 24px; }
+    .topbar { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 22px; }
+    h1 { margin: 0; font-size: clamp(28px, 5vw, 40px); line-height: 1.12; letter-spacing: -0.04em; }
+    h2 { font-size: 20px; margin: 0; }
+    h3 { font-size: 16px; margin: 0; }
     p { margin: 8px 0; }
-    section { background: #fff; border: 1px solid #ddd6c8; border-radius: 12px; padding: 16px; margin-top: 12px; }
-    label { display: block; margin: 8px 0 4px; font-weight: 600; }
-    select, input[type="text"], input[type="search"] { width: min(100%, 420px); font: inherit; padding: 8px; border: 1px solid #b7ad9e; border-radius: 8px; background: #fff; }
-    button { font: inherit; padding: 8px 12px; border-radius: 8px; border: 1px solid #1c1915; background: #1c1915; color: #fff; cursor: pointer; }
-    button.secondary { background: #fff; color: #1c1915; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .cards { display: flex; flex-wrap: wrap; gap: 12px; }
-    .card { width: 280px; border: 2px solid transparent; border-radius: 12px; padding: 8px; background: #faf8f4; }
-    .card.selected { border-color: #1c1915; }
-    .card img, .state img { width: 96px; height: 96px; object-fit: cover; background: #000; border-radius: 8px; }
-    .states { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-    .state { width: 104px; font-size: 12px; }
-    .badge { display: inline-block; padding: 2px 6px; border-radius: 999px; background: #e7efe4; }
-    .badge.off, .badge.error { background: #f8d7d4; }
-    .bot { display: block; padding: 8px; border-bottom: 1px solid #eee; }
-    #virtual-log, #grok-link, #grok-boundary { white-space: pre-wrap; word-break: break-word; background: #f6f3ec; padding: 8px; border-radius: 8px; }
-    .muted { color: #5c564c; }
+    a { color: #6d3b22; }
+    .skip {
+      position: absolute;
+      top: 8px;
+      left: 12px;
+      padding: 8px 12px;
+      background: var(--peach);
+      border-radius: 12px;
+      transform: translateY(-150%);
+    }
+    .skip:focus { z-index: 1; transform: none; }
+    .studio { display: grid; grid-template-columns: minmax(0, 0.88fr) minmax(0, 1.12fr); gap: 16px; }
+    .control-stack, .tail { display: grid; gap: 12px; align-content: start; min-width: 0; }
+    .tail { margin-top: 16px; }
+    section, .tail > details {
+      min-width: 0;
+      border: 1px solid var(--line);
+      border-radius: 19px;
+      padding: 16px;
+      background: var(--card);
+    }
+    .panel {
+      padding: 20px;
+      box-shadow: 0 8px 26px #5a3a240a;
+    }
+    #connect { background: var(--sage); border-color: var(--sage-edge); }
+    .character-panel { background: var(--peach-wash); border-color: #f0c4a4; }
+    .heading, .row, .port-row, .service-row { display: flex; align-items: center; gap: 8px; }
+    .heading, .row, .service-row { flex-wrap: wrap; }
+    .heading { justify-content: space-between; margin-bottom: 12px; }
+    .heading > * { margin: 0; }
+    .port-row input { flex: 1; min-width: 0; }
+    .connection-meta { display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+    #session-gate { margin: 0; }
+    #bot-status:focus { outline-offset: 0; }
+    .service-row { margin: 8px 0; }
+    label { display: block; margin: 8px 0 4px; font-weight: 650; }
+    .row label, label.row { display: inline-flex; margin: 0; min-height: 44px; }
+    input, select, button { font: inherit; color: inherit; }
+    select, input[type="text"], input[type="search"] {
+      width: 100%;
+      min-height: 44px;
+      padding: 8px 12px;
+      border: 1px solid #b7a591;
+      border-radius: 10px;
+      background: var(--card);
+    }
+    input[type="radio"], input[type="checkbox"] { width: 17px; height: 17px; margin: 0; accent-color: var(--focus); }
+    button {
+      min-height: 44px;
+      padding: 8px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--peach-deep);
+      background: var(--peach);
+      cursor: pointer;
+      font-weight: 700;
+    }
+    button.secondary { background: var(--card); border-color: #b7a591; }
+    button:disabled { opacity: 0.55; cursor: default; }
+    :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+    summary { cursor: pointer; font-weight: 650; overflow-wrap: anywhere; }
+    details > summary { padding: 8px 0; }
+    .tail > details { padding-block: 5px; }
+    .tail > details[open] { padding-bottom: 14px; }
+    .tail > details > summary { min-height: 44px; padding-block: 11px; }
+    .advanced-content { display: grid; gap: 12px; }
+    .advanced-content > details { border-top: 1px solid var(--line); }
+    .muted { color: var(--muted); font-size: 14px; }
+    .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; background: var(--ok-bg); color: var(--ok-ink); font-size: 14px; }
+    .badge.off { background: #f2ebdf; color: var(--muted); }
+    .badge.error, #step-error, #session-error { background: var(--danger-bg); color: var(--danger-ink); }
+    .message { overflow-wrap: anywhere; }
+    #step-error, #session-error { padding: 8px 10px; border-radius: 10px; }
+    #step-retry { margin-bottom: 10px; }
+    #session-stop { white-space: nowrap; }
+    #session-options { margin-top: 4px; }
+    #session-options > summary { min-height: 36px; }
+    .service-row label, .bot {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+      padding: 7px 10px;
+      min-height: 42px;
+      background: var(--card);
+      border: 1px solid #b7a591;
+      border-radius: 10px;
+      cursor: pointer;
+      overflow-wrap: anywhere;
+    }
+    .service-row label:has(:checked), .bot:has(:checked) { background: var(--lilac); border-color: #9f7eaa; }
+    #bot-list, #chat-picks { display: grid; gap: 6px; }
+    #bot-list { max-height: 152px; overflow: auto; padding: 4px; margin: 0 -4px; }
+    #bot-list > p { margin: 2px 0; }
+    #bot-tools { margin-top: 5px; }
+    #bot-tools .row { flex-wrap: nowrap; }
+    #bot-tools input { min-width: 0; }
+    #chat-picks button { text-align: start; overflow-wrap: anywhere; }
+    .character-preview {
+      display: grid;
+      justify-items: center;
+      grid-template-columns: minmax(0, 1fr);
+      gap: 6px;
+      padding: 12px;
+      margin-bottom: 12px;
+      text-align: center;
+      border-radius: 14px;
+      background: #fff4e9;
+    }
+    .character-preview img { width: 154px; height: 154px; object-fit: contain; border-radius: 14px; background: #241c18; }
+    .character-preview h3 { font-size: 19px; overflow-wrap: anywhere; }
+    .character-preview p { margin: 0; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 6px;
+      padding: 4px 4px 8px;
+      overflow-x: auto;
+    }
+    .cards > p { grid-column: 1 / -1; }
+    .card {
+      display: grid;
+      justify-items: center;
+      align-content: start;
+      gap: 4px;
+      min-width: 0;
+      padding: 6px 4px;
+      font-size: 13px;
+      line-height: 1.25;
+      background: var(--card);
+      border-color: #b7a591;
+      overflow-wrap: anywhere;
+    }
+    .card[aria-pressed="true"] { border-color: var(--focus); box-shadow: inset 0 0 0 1px var(--focus); background: #fff0e3; }
+    .card img, .state img { width: 44px; height: 44px; object-fit: contain; border-radius: 6px; background: #241c18; }
+    .states { display: flex; flex-wrap: wrap; gap: 8px; }
+    .state { width: 125px; font-size: 13px; overflow-wrap: anywhere; }
+    .state .badge { font-size: 12px; }
+    .result-text, #session-log, #upload-plan, #upload-result, #choice-line, #virtual-log, #grok-link, #proof-log {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      padding: 8px 10px;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: var(--card);
+    }
+    #session-heard, #result-note { margin: 4px 0; }
+    #session-heard.failed { color: var(--danger-ink); }
+    #session-log:empty, .result-text:empty, #choice-line:empty, #session-decision:empty, #grok-link:empty, #virtual-log:empty, #upload-result:empty, #upload-tool:empty, #upload-plan:empty, #session-handle:empty, #session-capture:empty, #stt-result:empty, #save-state:empty { display: none; }
+    .lang-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    @media (max-width: 820px) {
+      .cards {
+        grid-template-columns: none;
+        grid-auto-flow: column;
+        grid-auto-columns: minmax(75px, 1fr);
+      }
+    }
+    @media (max-width: 680px) {
+      main { padding: 18px 12px 28px; }
+      .topbar { margin-bottom: 14px; }
+      .studio { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+      .panel { padding: 13px; }
+      .heading { margin-bottom: 8px; }
+      .character-preview {
+        grid-template-columns: 72px minmax(0, 1fr);
+        justify-items: start;
+        align-content: center;
+        column-gap: 10px;
+        padding: 8px;
+        text-align: start;
+      }
+      .character-preview img { width: 72px; height: 72px; grid-row: 1 / span 2; }
+      .character-preview h3 { align-self: end; font-size: 17px; }
+      .character-preview p { align-self: start; font-size: 13px; }
+    }
   </style>
 </head>
 <body hidden>
+<a class="skip" href="#connect" data-ko="연결로 이동" data-en="Skip to connection"></a>
 <main>
-  <h1>Potetobot</h1>
-  <p id="intro" data-ko="이 PC의 127.0.0.1에서만 여는 호스트 화면이다. 자격 증명은 브라우저에 두지 않는다." data-en="This host page opens only on 127.0.0.1 of this PC. Credentials stay off the browser."></p>
+  <header class="topbar"><h1>Potetobot</h1></header>
+  <p id="step-error" class="message" role="alert" hidden></p>
+  <button type="button" class="secondary" id="step-retry" hidden data-ko="다시 시도" data-en="Retry"></button>
 
-  <section>
-    <h2 id="lang-title" data-ko="언어" data-en="Language"></h2>
-    <p class="muted" id="lang-help" data-ko="화면 언어와 음성 인식 언어는 따로 저장된다. 기본은 둘 다 한국어다." data-en="The screen language and the speech-recognition language are stored separately. Korean is the default for both."></p>
-    <label for="ui-language" id="ui-label" data-ko="화면 언어" data-en="Screen language"></label>
-    <select id="ui-language">
-      <option value="ko">한국어</option>
-      <option value="en">English</option>
-    </select>
-    <label for="stt-language" id="stt-label" data-ko="음성 인식 언어" data-en="Speech-recognition language"></label>
-    <select id="stt-language">
-      <option value="ko">한국어</option>
-      <option value="en">English</option>
-    </select>
-    <div class="row" style="margin-top: 8px">
-      <button type="button" id="save-settings" data-ko="저장" data-en="Save"></button>
-      <button type="button" class="secondary" id="stt-probe" data-ko="인식 언어 확인" data-en="Check recognition language"></button>
-    </div>
-    <p id="stt-result"></p>
-  </section>
+  <div class="studio">
+    <div class="control-stack">
+      <section class="panel ports-panel" id="connect" tabindex="-1" aria-labelledby="port-title">
+        <div class="heading">
+          <h2 id="port-title" data-ko="연결" data-en="Connection"></h2>
+          <p id="session-state" class="badge off" role="status"></p>
+        </div>
+        <label for="session-port" id="session-port-label" data-ko="포트" data-en="Port"></label>
+        <div class="port-row">
+          <input id="session-port" type="text" list="session-ports" autocomplete="off" spellcheck="false">
+          <datalist id="session-ports"></datalist>
+          <button type="button" id="session-start" disabled data-ko="연결" data-en="Connect"></button>
+          <button type="button" class="secondary" id="session-stop" hidden data-ko="연결 해제" data-en="Disconnect"></button>
+        </div>
+        <div class="connection-meta">
+          <p id="session-gate" class="badge off" role="status" hidden></p>
+        </div>
+        <p id="session-error" class="message" role="alert" hidden></p>
+        <button type="button" class="secondary" id="session-retry" hidden data-ko="연결 상태 다시 확인" data-en="Check connection again"></button>
+        <details id="session-options">
+          <summary data-ko="전송 설정" data-en="Sending options"></summary>
+          <div id="session-before-connect">
+            <label class="row" for="session-arm">
+              <input id="session-arm" type="checkbox">
+              <span id="session-arm-label" data-ko="다음 연결에서 음성 자동 전송 승인" data-en="Approve automatic voice sending on the next connection"></span>
+            </label>
+          </div>
+          <button type="button" class="secondary" id="session-approve" hidden></button>
+        </details>
+      </section>
 
-  <section>
-    <h2 id="provider-title" data-ko="주 소통 봇" data-en="Primary bot"></h2>
-    <div class="row">
-      <label><input type="radio" name="provider" id="provider-orca" value="orca_bots" checked> Orca Bot</label>
-      <label><input type="radio" name="provider" id="provider-grok" value="grok_bot"> Grok Bot</label>
+      <section class="panel" aria-labelledby="session-title">
+        <h2 id="session-title" data-ko="봇" data-en="Bot"></h2>
+        <div class="service-row" role="radiogroup" aria-labelledby="provider-title">
+          <span id="provider-title" class="muted" data-ko="서비스" data-en="Service"></span>
+          <label><input type="radio" name="provider" id="provider-orca" value="orca_bots" checked> Orca Bot</label>
+          <label><input type="radio" name="provider" id="provider-grok" value="grok_bot"> Grok Bot</label>
+        </div>
+        <div id="orca-panel">
+          <div id="bot-list" role="radiogroup" aria-labelledby="session-title"></div>
+          <details id="bot-tools">
+            <summary data-ko="봇 검색 및 새로고침" data-en="Find or refresh bots"></summary>
+            <label for="bot-search" id="search-label" data-ko="검색" data-en="Search"></label>
+            <div class="row">
+              <input id="bot-search" type="search" autocomplete="off">
+              <button type="button" class="secondary" id="bot-refresh" data-ko="새로고침" data-en="Refresh"></button>
+            </div>
+          </details>
+        </div>
+        <div id="grok-panel" hidden>
+          <label for="grok-id" id="grok-id-label" data-ko="공유 링크의 봇 ID" data-en="Bot ID from the share link"></label>
+          <input id="grok-id" type="text" autocomplete="off" spellcheck="false">
+        </div>
+        <p id="bot-status" class="muted message" role="status" tabindex="-1" hidden></p>
+        <div id="chat-picks"></div>
+        <button type="button" class="secondary" id="route-refresh" hidden data-ko="대화 다시 확인" data-en="Check conversations"></button>
+      </section>
     </div>
-    <div id="orca-panel">
-      <label for="bot-search" id="search-label" data-ko="검색" data-en="Search"></label>
-      <input id="bot-search" type="search" autocomplete="off">
-      <div class="row" style="margin-top: 8px">
-        <button type="button" class="secondary" id="bot-refresh" data-ko="새로고침" data-en="Refresh"></button>
+
+    <section class="panel character-panel" aria-labelledby="character-title">
+      <div class="heading"><h2 id="character-title" data-ko="ESP32 캐릭터" data-en="ESP32 character"></h2></div>
+      <div id="character-preview" class="character-preview" hidden>
+        <img id="character-image" alt="">
+        <h3 id="character-name"></h3>
+        <p id="character-help" class="muted"></p>
       </div>
-      <div id="bot-list"></div>
-      <p class="muted" id="orca-help" data-ko="목록은 orca bot list --json이다. 이름은 하나만 고른다. 가짜 봇은 넣지 않는다." data-en="The list is orca bot list --json. Choose one name. Empty results are not filled with fake bots."></p>
-    </div>
-    <div id="grok-panel" hidden>
-      <p id="grok-boundary"></p>
-      <label for="grok-id" id="grok-id-label" data-ko="Share 링크로 복사한 봇 id" data-en="Bot id copied from the Share link"></label>
-      <input id="grok-id" type="text" autocomplete="off" spellcheck="false">
-      <label for="grok-text" id="grok-text-label" data-ko="앱에 넣어 볼 문장 (보내지 않음)" data-en="Sentence to place in the app (not sent)"></label>
-      <input id="grok-text" type="text" maxlength="1000" autocomplete="off">
-      <div class="row" style="margin-top: 8px">
-        <button type="button" class="secondary" id="grok-open" data-ko="앱 링크 만들기" data-en="Build app link"></button>
+      <div id="characters" class="cards" role="group" aria-labelledby="character-title"></div>
+      <p id="character-status" class="muted message" role="alert" hidden></p>
+      <button type="button" class="secondary" id="character-retry" hidden data-ko="캐릭터 다시 선택" data-en="Retry character selection"></button>
+    </section>
+  </div>
+
+  <div class="tail">
+    <p id="session-heard" class="muted" role="status" hidden></p>
+    <details id="results" hidden>
+      <summary data-ko="전사 및 답변" data-en="Transcript and replies"></summary>
+      <div id="transcript-entry" hidden>
+        <h3 data-ko="전사" data-en="Transcript"></h3>
+        <p id="session-transcript" class="result-text"></p>
       </div>
-      <p id="grok-link"></p>
-      <p class="muted" id="grok-send-note" data-ko="이 링크는 앱을 열고, 입력칸이 비어 있을 때만 문장을 채운다. 전송은 하지 않는다. 웹훅 HTTP 200은 수락이지 답이 아니다." data-en="This link opens the app and fills the box only when the box is empty. It does not send. Webhook HTTP 200 is acceptance, not an answer."></p>
-    </div>
-  </section>
-
-  <section>
-    <h2 id="character-title" data-ko="캐릭터" data-en="Characters"></h2>
-    <p class="muted" id="character-help" data-ko="보드는 frame_table.c의 장 수가 1 이상인 상태만 그린다. 디스크의 PNG는 미리보기이고, 이번 화면은 펌웨어에 이미지를 넣지 않는다." data-en="The board draws a state only when frame_table.c has at least one frame. PNGs on disk are previews. This page does not put images into the firmware."></p>
-    <div id="characters" class="cards"></div>
-  </section>
-
-  <section>
-    <h2 id="virtual-title" data-ko="가상 시리얼" data-en="Virtual serial"></h2>
-    <p class="muted" id="virtual-help" data-ko="유한 수신 버퍼로 AUD를 넣고 기존 세션을 돌린다. COM 포트는 열지 않는다. 질문은 로컬 스텁이며 Orca나 Grok으로 보내지 않는다." data-en="AUD bytes go through a finite receive buffer and the existing session. No COM port is opened. The question stays on a local stub and is not sent to Orca or Grok."></p>
-    <div class="row">
-      <button type="button" id="virtual-speak" data-ko="정상 발화" data-en="Good utterance"></button>
-      <button type="button" class="secondary" id="virtual-error" data-ko="오류 발화" data-en="Error utterance"></button>
-    </div>
-    <p id="virtual-state"></p>
-    <div id="virtual-log"></div>
-  </section>
-
-  <section>
-    <h2 id="port-title" data-ko="포트" data-en="Ports"></h2>
-    <p class="muted" id="port-help" data-ko="Windows 이름은 레지스트리에서만 읽는다. 시작을 눌러야 그 포트가 세션 프로세스에서 열린다. 페이지를 열거나 목록을 고쳐도 보내지 않는다. Mac과 Linux 장치는 이 PC에서 측정하지 않았다." data-en="Windows names are read from the registry only. Start opens that port in the session process. Opening the page or refreshing a list does not send. Mac and Linux devices were not measured on this PC."></p>
-    <label for="session-port" id="session-port-label" data-ko="이번 세션 포트" data-en="Port for this session"></label>
-    <input id="session-port" type="text" autocomplete="off" spellcheck="false">
-    <div class="row" style="margin-top: 8px">
-      <button type="button" id="session-start" data-ko="시작" data-en="Start"></button>
-      <button type="button" class="secondary" id="session-stop" data-ko="정지" data-en="Stop"></button>
-    </div>
-    <p id="session-state"></p>
-    <p id="session-handle" class="muted"></p>
-    <div id="session-log"></div>
-    <div id="ports"></div>
-  </section>
-  <p id="save-state" class="muted"></p>
+      <div id="board-answer-entry" hidden>
+        <h3 data-ko="보드에 표시된 답변" data-en="Reply shown on board"></h3>
+        <p id="board-answer" class="result-text"></p>
+      </div>
+      <div id="ask-answer-entry" hidden>
+        <h3 data-ko="텍스트 요청 결과" data-en="Message result"></h3>
+        <p id="ask-result" class="result-text" aria-live="polite"></p>
+      </div>
+    </details>
+    <details id="advanced">
+      <summary data-ko="추가 설정" data-en="More settings"></summary>
+      <div class="advanced-content">
+        <details id="ask-settings">
+          <summary id="ask-title" data-ko="직접 메시지 보내기" data-en="Send a message"></summary>
+          <p class="muted" id="ask-help" data-ko="보내기를 누르면 선택한 대화로 이 메시지를 보냅니다." data-en="Send delivers this message to the selected conversation."></p>
+          <label for="ask-text" id="ask-label" data-ko="문장" data-en="Sentence"></label>
+          <input id="ask-text" type="text" maxlength="2000" autocomplete="off">
+          <div class="row" style="margin-top: 8px">
+            <button type="button" id="ask-send" disabled data-ko="보내기" data-en="Send"></button>
+          </div>
+        </details>
+        <details id="grok-settings" hidden>
+          <summary data-ko="Grok 앱 링크" data-en="Grok app link"></summary>
+          <label for="grok-text" id="grok-text-label" data-ko="앱에서 열 문장" data-en="Draft text"></label>
+          <input id="grok-text" type="text" maxlength="1000" autocomplete="off">
+          <button type="button" class="secondary" id="grok-open" data-ko="앱 링크 만들기" data-en="Build app link"></button>
+          <p id="grok-link"></p>
+          <p class="muted" id="grok-send-note" data-ko="링크는 앱의 빈 입력칸에 문장을 채웁니다. 전송은 앱에서 직접 할 수 있어요." data-en="The link fills the empty draft in the app. You can send it from the app."></p>
+          <p id="grok-reason" class="muted"></p>
+          <p id="grok-focus" class="muted"></p>
+          <p id="grok-boundary" class="muted"></p>
+          <ul id="grok-docs"></ul>
+        </details>
+        <details id="upload-settings">
+          <summary id="upload-title" data-ko="캐릭터 설치" data-en="Install character"></summary>
+          <p class="muted" id="upload-help" data-ko="드라이런은 가상 장치다. COM 포트를 열지 않는다. 쓰기는 포트, 선택한 팩, 확인 체크만으로 설치된 esptool을 실행한다. 별도의 수동 환경 변수는 없다. 팩 ID, 경로, 해시, PTR1, 8MiB, ESP32-S3, 입력한 포트가 같을 때만 실행된다. 설치된 esptool 경로가 없으면 도구 설정 오류를 보이고 포트를 열지 않는다." data-en="The dry run uses a virtual device and does not open a COM port. Write runs the installed esptool from the port, the selected pack, and the confirm box. No separate manual environment variable is required. The tool runs only when the pack ID, path, hash, PTR1, 8MiB bound, ESP32-S3 chip, and the typed port all match. A missing installed esptool path is a tool setup error and does not open a port."></p>
+          <p id="upload-tool"></p>
+          <p id="upload-plan"></p>
+          <label for="upload-port" id="upload-port-label" data-ko="쓸 포트" data-en="Port to write"></label>
+          <input id="upload-port" type="text" autocomplete="off" spellcheck="false">
+          <label class="row" for="upload-arm">
+            <input id="upload-arm" type="checkbox">
+            <span id="upload-arm-label" data-ko="이 이미지와 이 포트에 쓰는 것을 확인한다" data-en="I confirm writing this exact image to this port"></span>
+          </label>
+          <div class="row" style="margin-top: 8px">
+            <button type="button" id="upload-confirm" data-ko="선택 팩 드라이런" data-en="Dry-run selected pack"></button>
+            <button type="button" class="secondary" id="upload-write" data-ko="확인 후 쓰기" data-en="Write after confirm"></button>
+          </div>
+          <p id="upload-result" aria-live="polite"></p>
+        </details>
+        <details id="lang-settings">
+          <summary id="lang-title" data-ko="언어" data-en="Language"></summary>
+          <div class="lang-grid">
+            <div>
+              <label for="ui-language" id="ui-label" data-ko="화면 언어" data-en="Screen language"></label>
+              <select id="ui-language">
+                <option value="ko">한국어</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div>
+              <label for="stt-language" id="stt-label" data-ko="음성 인식 언어" data-en="Speech-recognition language"></label>
+              <select id="stt-language">
+                <option value="ko">한국어</option>
+                <option value="zh">中文</option>
+                <option value="ja">日本語</option>
+                <option value="en">English</option>
+              </select>
+            </div>
+            <div class="row">
+              <button type="button" id="save-settings" data-ko="저장" data-en="Save"></button>
+              <button type="button" class="secondary" id="stt-probe" data-ko="인식 언어 확인" data-en="Check recognition language"></button>
+            </div>
+          </div>
+          <p id="stt-result" aria-live="polite"></p>
+          <p id="settings-state" class="muted" role="status"></p>
+        </details>
+        <details id="virtual-settings">
+          <summary id="virtual-title" data-ko="가상 테스트" data-en="Virtual test"></summary>
+          <p class="muted" id="virtual-help" data-ko="유한 수신 버퍼로 AUD를 넣고 기존 세션을 돌린다. COM 포트는 열지 않는다. 질문은 로컬 스텁이며 Orca나 Grok으로 보내지 않는다." data-en="AUD bytes go through a finite receive buffer and the existing session. No COM port is opened. The question stays on a local stub and is not sent to Orca or Grok."></p>
+          <div class="row">
+            <button type="button" id="virtual-speak" data-ko="정상 발화" data-en="Good utterance"></button>
+            <button type="button" class="secondary" id="virtual-error" data-ko="오류 발화" data-en="Error utterance"></button>
+          </div>
+          <p id="virtual-state" role="status"></p>
+          <div id="virtual-log"></div>
+        </details>
+        <details id="diag-settings">
+          <summary id="diag-title" data-ko="진단" data-en="Diagnostics"></summary>
+          <p id="choice-line" class="muted" aria-live="polite"></p>
+          <pre id="proof-log" hidden></pre>
+          <p id="save-state" class="muted" aria-live="polite"></p>
+          <p id="port-help" class="muted" data-ko="감지된 포트" data-en="Detected ports"></p>
+          <div id="ports"></div>
+          <p id="session-decision" class="muted"></p>
+          <p id="session-handle" class="muted"></p>
+          <p id="session-capture" class="muted"></p>
+          <div id="session-log"></div>
+          <div id="character-states"></div>
+        </details>
+      </div>
+    </details>
+  </div>
 </main>
 <script>
 const text = {
@@ -125,15 +416,36 @@ const text = {
   listFail: { ko: "Orca 목록을 읽지 못했다.", en: "Could not read the Orca list." },
   none: { ko: "봇이 없다.", en: "No bots." },
   noMatch: { ko: "검색 결과가 없다.", en: "No search matches." },
-  missing: { ko: "저장한 이름이 전체 목록에 없다.", en: "The saved name is not in the full list." },
   connected: { ko: "연결됨", en: "Connected" },
   failed: { ko: "실패", en: "Failed" },
-  stopped: { ko: "정지", en: "Stopped" },
+  stopped: { ko: "연결 안 됨", en: "Disconnected" },
+  checking: { ko: "확인 중", en: "Checking" },
+  unavailable: { ko: "상태 확인 불가", en: "Status unavailable" },
+  sessionFail: { ko: "연결 상태를 읽지 못했어요.", en: "Could not check the connection." },
+  connectFail: { ko: "연결하지 못했어요. 포트를 확인해 주세요.", en: "Could not connect. Check the port." },
+  portRequired: { ko: "포트를 입력해 주세요.", en: "Enter a port." },
+  portBusy: { ko: "이미 사용 중인 포트예요.", en: "This port is already in use." },
+  actionFail: { ko: "요청을 완료하지 못했어요. 다시 시도해 주세요.", en: "Could not complete the request. Try again." },
+  sendOff: { ko: "음성 무발송", en: "Automatic voice sending off" },
+  sendOn: { ko: "음성 자동 전송 승인됨", en: "Automatic voice sending approved" },
+  approve: { ko: "음성 자동 전송 승인", en: "Approve automatic voice sending" },
+  revoke: { ko: "전송 승인 해제", en: "Turn off automatic sending" },
+  botLoading: { ko: "봇을 불러오는 중…", en: "Loading bots…" },
+  characterLoading: { ko: "캐릭터를 불러오는 중…", en: "Loading characters…" },
+  characterEmpty: { ko: "표시할 캐릭터가 없어요.", en: "No characters to show." },
+  characterReady: { ko: "미리보기 · 설치는 추가 설정에서", en: "Preview · Install in More settings" },
+  characterLoadFail: { ko: "캐릭터를 불러오지 못했어요.", en: "Could not load characters." },
+  characterFail: { ko: "캐릭터를 선택하지 못했어요.", en: "Could not select the character." },
+  routeFail: { ko: "대화를 확인하지 못했어요.", en: "Could not check conversations." },
+  routeUnavailable: { ko: "보낼 수 있는 대화가 없어요.", en: "No conversation is available for sending." },
+  grokUnavailable: { ko: "Grok 앱에서 봇을 사용할 수 있는지 확인해 주세요.", en: "Check that the bot is available in the Grok app." },
   handle: { ko: "핸들", en: "Handle" },
   copy: { ko: "복사", en: "Copy" },
   copied: { ko: "복사했다", en: "Copied" },
   board: { ko: "보드", en: "On board" },
   asset: { ko: "미리보기만", en: "Preview only" },
+  uploadable: { ko: "업로드 가능", en: "Uploadable" },
+  previewOnly: { ko: "미리보기 전용", en: "Preview only" },
   frames: { ko: "장", en: "frames" },
   probeFail: { ko: "인식 언어를 확인하지 못했다.", en: "Could not check the recognition language." },
   virtualFail: { ko: "가상 시리얼이 실패했다.", en: "Virtual serial failed." },
@@ -143,15 +455,36 @@ const text = {
   opened: { ko: "포트를 열지 않음", en: "Port was not opened" },
   measured: { ko: "이 PC에서 읽음", en: "Read on this PC" },
   notMeasured: { ko: "이 PC에서 측정하지 않음", en: "Not measured on this PC" },
-  connectOff: { ko: "연결 꺼짐", en: "Connect off" }
+  toolSetup: { ko: "도구 설정 오류. 설치된 esptool 경로가 없다. 포트는 열지 않는다.", en: "Tool setup error. The installed esptool path is missing. The port was not opened." },
+  leaseVoice: { ko: "잠금은 음성 소유로 돌아갔다. 음성 세션은 시작하지 않았다.", en: "The lease returned to voice. No voice session was started." },
+  reselect: { ko: "고른 대화가 없거나 유효하지 않다. 봇과 대화를 다시 고르세요.", en: "The chosen conversation is missing or not valid. Pick the bot and conversation again." },
+  pickChat: { ko: "열린 대화가 둘 이상이다. 대화를 고르세요.", en: "More than one conversation is open. Pick one." },
+  hearTranscribing: { ko: "전사 중", en: "Transcribing" },
+  hearReady: { ko: "전사 완료", en: "Transcription complete" },
+  hearFailed: { ko: "전사 실패", en: "Transcription failed" }
 };
 
 const sessionToken = document.querySelector('meta[name="potetobot-token"]').content;
 let settings = { uiLanguage: "ko", sttLanguage: "ko", provider: "orca_bots", botId: "", grokBotId: "", characterId: "poteto" };
-let allBots = [];
-let listError = "";
-let characters = [];
+let allBots = null;
+let listError = false;
+let characters = null;
+let choosingCharacter = false;
 let sessionTimer = 0;
+let sessionStatus = null;
+let sessionBusy = false;
+let sessionUnavailable = false;
+let sessionError = "";
+let sessionVersion = 0;
+let routeVersion = 0;
+let choiceVersion = 0;
+let choicePending = Promise.resolve();
+let decision = { status: "", sendable: false, chats: [], titles: [] };
+let sessionChoice = { provider: "orca_bots", botId: "", chatId: "", grokBotId: "" };
+let characterChoice = "poteto";
+let uploadPlan = null;
+let lastUploadAction = "dry-run";
+let lastCharacterAttempt = "poteto";
 
 function lang() { return settings.uiLanguage === "en" ? "en" : "ko"; }
 function say(key) { return text[key][lang()]; }
@@ -170,11 +503,35 @@ function postJson(path, body) {
 function applyLanguage() {
   document.documentElement.lang = lang();
   document.querySelectorAll("[data-ko]").forEach((node) => {
+    if (node.id === "step-retry") return;
     node.textContent = node.getAttribute(lang() === "en" ? "data-en" : "data-ko");
   });
   drawBots();
   drawCharacters();
   drawPorts(window.__ports || null);
+  renderSession();
+  renderRoute();
+  showChoice();
+}
+
+function showChoice() {
+  const node = document.getElementById("choice-line");
+  node.textContent = "session " + sessionChoice.provider + " " + (sessionChoice.botId || "-") + " " + (sessionChoice.chatId || "-") + " " + (decision.status || "-") + " character " + characterChoice;
+}
+
+function showStepError(step, message) {
+  const banner = document.getElementById("step-error");
+  const retry = document.getElementById("step-retry");
+  banner.hidden = false;
+  banner.textContent = message;
+  retry.hidden = false;
+  retry.dataset.step = step;
+  retry.textContent = lang() === "en" ? "Retry" : "다시 시도";
+}
+
+function clearStepError() {
+  document.getElementById("step-error").hidden = true;
+  document.getElementById("step-retry").hidden = true;
 }
 
 function selectedProvider() {
@@ -185,10 +542,12 @@ function showProvider() {
   const grok = selectedProvider() === "grok_bot";
   document.getElementById("orca-panel").hidden = grok;
   document.getElementById("grok-panel").hidden = !grok;
+  document.getElementById("grok-settings").hidden = !grok;
 }
 
 async function loadSettings() {
   const response = await fetch("/api/settings");
+  if (!response.ok) throw new Error("settings");
   settings = await response.json();
   document.getElementById("ui-language").value = settings.uiLanguage;
   document.getElementById("stt-language").value = settings.sttLanguage;
@@ -197,6 +556,29 @@ async function loadSettings() {
   document.getElementById("grok-id").value = settings.grokBotId || "";
   showProvider();
   applyLanguage();
+}
+
+async function restorePair() {
+  const response = await fetch("/api/onboard");
+  if (!response.ok) return;
+  const choice = await response.json();
+  if (!choice || typeof choice !== "object") return;
+  if (choice.provider === "orca_bots" || choice.provider === "grok_bot") {
+    sessionChoice.provider = choice.provider;
+    document.getElementById("provider-grok").checked = choice.provider === "grok_bot";
+    document.getElementById("provider-orca").checked = choice.provider !== "grok_bot";
+    showProvider();
+  }
+  if (choice.botId) sessionChoice.botId = choice.botId;
+  if (choice.characterId) {
+    characterChoice = choice.characterId;
+    settings.characterId = characterChoice;
+  }
+  if (typeof choice.chatId === "string") sessionChoice.chatId = choice.chatId;
+  if (choice.grokBotId) {
+    sessionChoice.grokBotId = choice.grokBotId;
+    document.getElementById("grok-id").value = choice.grokBotId;
+  }
 }
 
 async function saveSettings() {
@@ -212,14 +594,14 @@ async function saveSettings() {
   if (chosen) body.botId = chosen.value;
   const response = await postJson("/api/settings", body);
   const payload = await response.json();
-  const state = document.getElementById("save-state");
+  const state = document.getElementById("settings-state");
   if (!response.ok) {
     state.textContent = payload.error || say("saveFail");
     return;
   }
   settings = payload;
-  state.textContent = say("saved");
   applyLanguage();
+  state.textContent = say("saved");
 }
 
 async function probe() {
@@ -238,22 +620,13 @@ function drawBots() {
   const q = document.getElementById("bot-search").value.trim().toLowerCase();
   const host = document.getElementById("bot-list");
   host.replaceChildren();
-  if (listError) {
-    const error = document.createElement("p");
-    error.className = "badge error";
-    error.textContent = listError;
-    host.appendChild(error);
-    return;
-  }
-  const rows = allBots.filter((bot) => !q || (bot.name + " " + bot.id + " " + bot.specialty).toLowerCase().includes(q));
-  if (!allBots.length) {
-    const empty = document.createElement("p");
-    empty.textContent = say("none");
-    host.appendChild(empty);
-  } else if (!rows.length) {
-    const empty = document.createElement("p");
-    empty.textContent = say("noMatch");
-    host.appendChild(empty);
+  const bots = allBots || [];
+  const rows = bots.filter((bot) => !q || [bot.name, bot.id, bot.specialty].join(" ").toLowerCase().includes(q));
+  if (listError || !rows.length) {
+    const message = document.createElement("p");
+    message.className = "muted";
+    message.textContent = say(listError ? "listFail" : !allBots ? "botLoading" : bots.length ? "noMatch" : "none");
+    host.appendChild(message);
   }
   rows.forEach((bot) => {
     const label = document.createElement("label");
@@ -261,40 +634,59 @@ function drawBots() {
     const input = document.createElement("input");
     input.type = "radio";
     input.name = "bot";
-    input.value = bot.name;
-    input.checked = bot.name === settings.botId;
-    label.appendChild(input);
-    label.append(" " + bot.name + " · " + bot.agent);
-    const detail = document.createElement("div");
-    detail.className = "muted";
-    detail.textContent = bot.specialty;
-    label.appendChild(detail);
+    input.value = bot.id;
+    input.checked = bot.id === sessionChoice.botId;
+    label.append(input, bot.name);
+    if (bot.specialty) label.title = bot.specialty;
     host.appendChild(label);
   });
-  if (settings.botId && allBots.length && !allBots.some((bot) => bot.name === settings.botId)) {
-    const missing = document.createElement("p");
-    missing.textContent = say("missing") + " " + settings.botId;
-    host.appendChild(missing);
-  }
 }
 
 async function refreshBots() {
-  const response = await fetch("/api/bots?provider=orca_bots");
-  const payload = await response.json();
-  if (!payload.ok) {
-    listError = payload.error || say("listFail");
-    drawBots();
-    return;
+  try {
+    const response = await fetch("/api/bots?provider=orca_bots");
+    const payload = await response.json();
+    if (!response.ok || !payload.ok) throw new Error(payload.error);
+    listError = false;
+    allBots = payload.bots || [];
+    const adopted = chooseBot(sessionChoice.botId, allBots);
+    if (adopted) sessionChoice.botId = adopted;
+  } catch {
+    listError = true;
   }
-  listError = "";
-  allBots = payload.bots || [];
   drawBots();
+}
+
+function chooseBot(stored, bots) {
+  const rows = (bots || []).filter((bot) => bot && bot.id);
+  if (!stored) {
+    const top = rows.find((bot) => bot.name === "It'sMe" || bot.name === "잇츠미");
+    return top ? top.id : "";
+  }
+  if (rows.some((bot) => bot.id === stored)) return stored;
+  const named = rows.filter((bot) => bot.name === stored);
+  return named.length === 1 ? named[0].id : "";
 }
 
 async function loadGrok() {
   const response = await fetch("/api/bots?provider=grok_bot");
+  if (!response.ok) throw new Error("grok");
   const payload = await response.json();
   document.getElementById("grok-boundary").textContent = payload.note || "";
+  document.getElementById("grok-reason").textContent = payload.reason || "";
+  const docs = document.getElementById("grok-docs");
+  docs.replaceChildren();
+  Object.keys(payload.docs || {}).forEach((name) => {
+    const url = payload.docs[name];
+    const item = document.createElement("li");
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.target = "_blank";
+    anchor.rel = "noopener noreferrer";
+    anchor.textContent = url;
+    item.append(name + " ", anchor);
+    docs.appendChild(item);
+  });
 }
 
 function stateLabel(state) {
@@ -303,59 +695,102 @@ function stateLabel(state) {
   return state.id + " · " + board + " " + state.boardFrames + " " + say("frames") + " / png " + count;
 }
 
+function characterName(character) {
+  return character.name?.[lang()] || character.id;
+}
+
+function characterImage(character) {
+  return (character.previewKind === "avatar" ? "/avatars/" : "/frames/") + character.preview;
+}
+
 function drawCharacters() {
   const host = document.getElementById("characters");
   host.replaceChildren();
-  characters.forEach((character) => {
-    const card = document.createElement("article");
-    card.className = "card" + (character.id === settings.characterId ? " selected" : "");
-    const title = document.createElement("h3");
-    title.textContent = (character.name && character.name[lang()]) || character.id;
-    card.appendChild(title);
-    if (character.preview) {
-      const img = document.createElement("img");
-      img.src = "/frames/" + character.preview;
-      img.alt = character.id + " preview";
-      card.appendChild(img);
-    }
+  if (!characters?.length) {
+    const message = document.createElement("p");
+    message.className = "muted";
+    message.textContent = say(characters ? "characterEmpty" : "characterLoading");
+    host.appendChild(message);
+  }
+  for (const character of characters || []) {
     const pick = document.createElement("button");
     pick.type = "button";
-    pick.className = "secondary";
-    pick.textContent = character.id;
-    pick.addEventListener("click", () => {
-      settings.characterId = character.id;
-      drawCharacters();
-    });
-    card.appendChild(pick);
-    const states = document.createElement("div");
-    states.className = "states";
-    character.states.forEach((state) => {
-      const cell = document.createElement("div");
-      cell.className = "state";
-      if (state.assetFrames.length) {
-        const img = document.createElement("img");
-        img.src = "/frames/" + state.assetFrames[0];
-        img.alt = character.id + " " + state.id;
-        cell.appendChild(img);
-      }
-      const badge = document.createElement("div");
-      badge.className = "badge" + (state.boardCompatible ? "" : " off");
-      badge.textContent = stateLabel(state);
-      cell.appendChild(badge);
-      states.appendChild(cell);
-    });
-    card.appendChild(states);
-    const note = document.createElement("p");
-    note.className = "muted";
-    const noteText = character.note || {};
-    note.textContent = noteText[lang()] || noteText.en || "";
-    card.appendChild(note);
-    host.appendChild(card);
+    pick.className = "card";
+    pick.dataset.character = character.id;
+    if (character.preview) {
+      const img = document.createElement("img");
+      img.src = characterImage(character);
+      img.alt = "";
+      pick.appendChild(img);
+    }
+    pick.append(characterName(character));
+    pick.addEventListener("click", () => selectCharacter(character.id));
+    host.appendChild(pick);
+  }
+  updateCharacterPreview();
+  showCharacterDetails();
+  const selected = host.querySelector('[aria-pressed="true"]');
+  if (selected) host.scrollLeft = Math.max(0, selected.offsetLeft - host.offsetLeft - 4);
+}
+
+function updateCharacterPreview() {
+  const host = document.getElementById("characters");
+  for (const pick of host.querySelectorAll("button")) {
+    pick.setAttribute("aria-pressed", String(pick.dataset.character === characterChoice));
+  }
+  const current = characters?.find((item) => item.id === characterChoice);
+  const preview = document.getElementById("character-preview");
+  preview.hidden = !current;
+  if (current) {
+    const image = document.getElementById("character-image");
+    image.hidden = !current.preview;
+    if (current.preview) image.src = characterImage(current);
+    document.getElementById("character-name").textContent = characterName(current);
+    document.getElementById("character-help").textContent = say(current.uploadable ? "characterReady" : "previewOnly");
+  }
+  syncUpload();
+}
+
+function showCharacterDetails() {
+  const host = document.getElementById("character-states");
+  host.replaceChildren();
+  const current = characters?.find((item) => item.id === characterChoice);
+  if (!current || !document.getElementById("diag-settings").open) return;
+  const note = document.createElement("p");
+  note.className = "muted";
+  note.textContent = [current.uploadable ? say("uploadable") : say("previewOnly"), current.notice, current.note?.[lang()]].filter(Boolean).join(" · ");
+  host.appendChild(note);
+  const states = document.createElement("div");
+  states.className = "states";
+  current.states.forEach((state) => {
+    const cell = document.createElement("div");
+    cell.className = "state";
+    if (state.assetFrames.length) {
+      const image = document.createElement("img");
+      image.src = "/frames/" + state.assetFrames[0];
+      image.alt = "";
+      cell.appendChild(image);
+    }
+    const badge = document.createElement("div");
+    badge.className = "badge" + (state.boardCompatible ? "" : " off");
+    badge.textContent = stateLabel(state);
+    cell.appendChild(badge);
+    states.appendChild(cell);
   });
+  host.appendChild(states);
+}
+
+function syncUpload() {
+  const current = characters?.find((item) => item.id === characterChoice);
+  const armed = document.getElementById("upload-arm").checked;
+  const ready = uploadPlan && uploadPlan.ok === true && uploadPlan.character === characterChoice && !uploadPlan.toolError;
+  document.getElementById("upload-confirm").disabled = !current || current.uploadable !== true;
+  document.getElementById("upload-write").disabled = !current || current.uploadable !== true || !armed || !ready;
 }
 
 async function loadCharacters() {
   const response = await fetch("/api/characters");
+  if (!response.ok) throw new Error("characters");
   const payload = await response.json();
   characters = payload.characters || [];
   drawCharacters();
@@ -379,62 +814,164 @@ function drawPorts(report) {
 
 async function loadPorts() {
   const response = await fetch("/api/ports");
+  if (!response.ok) throw new Error("ports");
   const report = await response.json();
   drawPorts(report);
+  const ports = Object.values(report).flatMap((item) => item.ports || []);
+  document.getElementById("session-ports").replaceChildren(
+    ...Array.from(new Set(ports), (port) => new Option("", port))
+  );
   const input = document.getElementById("session-port");
-  if (!input.value && report.windows && report.windows.ports && report.windows.ports.length) {
-    input.value = report.windows.ports[0];
-  }
+  if (!input.value && ports.length) input.value = ports[0];
 }
 
 function showSession(payload) {
-  const state = document.getElementById("session-state");
+  sessionStatus = payload;
+  sessionUnavailable = false;
+  sessionError = payload.error ? (payload.error === "port busy" ? "portBusy" : "connectFail") : "";
+  if (payload.state === "connected" && payload.port) {
+    document.getElementById("session-port").value = payload.port;
+  }
   const handle = document.getElementById("session-handle");
-  const log = document.getElementById("session-log");
-  const name = payload.state === "connected" ? "connected" : payload.state === "failed" ? "failed" : "stopped";
-  state.className = "badge" + (payload.state === "failed" ? " error" : "");
-  state.textContent = say(name) + (payload.error ? " · " + payload.error : "");
   handle.textContent = payload.handle == null ? "" : say("handle") + " " + payload.handle;
-  log.textContent = (payload.cues || []).join("\n");
-  document.getElementById("session-start").disabled = payload.state === "connected";
+  const capture = document.getElementById("session-capture");
+  capture.textContent = payload.capture ? JSON.stringify(payload.capture) : "";
+  const cues = payload.cues || [];
+  document.getElementById("session-log").textContent = [payload.error, ...cues].filter(Boolean).join("\n");
+  const reply = cues.map((line) => /^CUE v1(?: \S+)? speak (.+)$/.exec(line)?.[1]).filter(Boolean).at(-1);
+  document.getElementById("board-answer").textContent = reply || "";
+  document.getElementById("session-transcript").textContent = payload.hear === "ready" ? payload.heard || "" : "";
+  renderSession();
+  renderResults();
+}
+
+function renderSession() {
+  const connected = sessionStatus?.state === "connected";
+  const state = document.getElementById("session-state");
+  const name = sessionUnavailable ? "unavailable" : !sessionStatus ? "checking" : connected ? "connected" : sessionStatus.state === "failed" ? "failed" : "stopped";
+  state.className = "badge" + (name === "connected" ? "" : name === "failed" || name === "unavailable" ? " error" : " off");
+  if (state.textContent !== say(name)) state.textContent = say(name);
+
+  const automatic = connected && sessionStatus.autoSend === true;
+  const gate = document.getElementById("session-gate");
+  gate.hidden = !sessionStatus || sessionUnavailable;
+  if (gate.textContent !== say(automatic ? "sendOn" : "sendOff")) gate.textContent = say(automatic ? "sendOn" : "sendOff");
+  gate.className = automatic ? "badge" : "badge off";
+  const error = document.getElementById("session-error");
+  error.hidden = !sessionError;
+  error.textContent = sessionError ? say(sessionError) : "";
+  document.getElementById("session-retry").hidden = !sessionUnavailable;
+  document.getElementById("session-port").readOnly = connected || sessionBusy;
+  document.getElementById("session-start").hidden = connected;
+  document.getElementById("session-start").disabled = !sessionStatus || sessionUnavailable || sessionBusy;
+  document.getElementById("session-stop").hidden = !connected;
+  document.getElementById("session-stop").disabled = sessionBusy;
+
+  const approve = document.getElementById("session-approve");
+  approve.hidden = !connected;
+  approve.disabled = sessionUnavailable || sessionBusy;
+  approve.textContent = say(automatic ? "revoke" : "approve");
+  document.getElementById("session-before-connect").hidden = connected;
+  const heard = document.getElementById("session-heard");
+  const phase = sessionStatus?.hear;
+  const label = { transcribing: "hearTranscribing", ready: "hearReady", failed: "hearFailed" }[phase];
+  heard.hidden = !label || phase === "ready";
+  heard.className = "muted " + (phase || "");
+  if (label && heard.textContent !== say(label)) heard.textContent = say(label);
+}
+
+function renderResults() {
+  const results = document.getElementById("results");
+  const entries = [
+    ["transcript-entry", "session-transcript"],
+    ["board-answer-entry", "board-answer"],
+    ["ask-answer-entry", "ask-result"]
+  ];
+  for (const [entry, value] of entries) {
+    document.getElementById(entry).hidden = !document.getElementById(value).textContent;
+  }
+  results.hidden = entries.every(([entry]) => document.getElementById(entry).hidden);
+  if (results.hidden) results.open = false;
+}
+
+async function changeSession(path, body) {
+  if (sessionBusy) return false;
+  sessionBusy = true;
+  sessionVersion += 1;
+  clearTimeout(sessionTimer);
+  const action = document.activeElement;
+  sessionError = "";
+  renderSession();
+  let ok = false;
+  try {
+    const response = await postJson("/api/session/" + path, body);
+    const payload = await response.json();
+    ok = response.ok && payload.accepted !== false && payload.state !== "failed";
+    if (payload.state) showSession(payload);
+    if (!ok) {
+      document.getElementById("session-log").textContent = payload.error || "";
+      sessionError = payload.error === "port busy" ? "portBusy" : path === "start" ? "connectFail" : "actionFail";
+    }
+  } catch {
+    sessionError = path === "start" ? "connectFail" : "actionFail";
+  } finally {
+    sessionBusy = false;
+    renderSession();
+    if (sessionStatus?.state === "connected") pollSession();
+    if (action?.id && [document.body, action].includes(document.activeElement)) {
+      const focus = action.hidden ? document.getElementById(path === "start" ? "session-stop" : "session-start") : action;
+      focus.focus();
+    }
+  }
+  return ok;
 }
 
 async function startSession() {
-  const chosen = document.querySelector("input[name=bot]:checked");
-  const body = {
-    port: document.getElementById("session-port").value.trim(),
+  const port = document.getElementById("session-port");
+  if (!port.value.trim()) {
+    sessionError = "portRequired";
+    renderSession();
+    port.focus();
+    return;
+  }
+  const arm = document.getElementById("session-arm");
+  const started = await changeSession("start", {
+    ...sessionChoice,
     provider: selectedProvider(),
-    botId: chosen ? chosen.value : (settings.botId || ""),
+    botId: selectedBotName(),
     grokBotId: document.getElementById("grok-id").value.trim(),
-    sttLanguage: document.getElementById("stt-language").value
-  };
-  const response = await postJson("/api/session/start", body);
-  const payload = await response.json();
-  showSession(payload);
-  if (payload.state === "connected") pollSession();
+    port: port.value.trim(),
+    sttLanguage: document.getElementById("stt-language").value,
+    autoSend: arm.checked
+  });
+  if (started) arm.checked = false;
 }
 
 async function stopSession() {
-  const response = await postJson("/api/session/stop", {});
-  const payload = await response.json();
-  showSession(payload);
-  if (sessionTimer) {
-    clearInterval(sessionTimer);
-    sessionTimer = 0;
+  await changeSession("stop", {});
+}
+
+async function readSession() {
+  const version = sessionVersion;
+  try {
+    const response = await fetch("/api/session");
+    if (!response.ok) throw new Error("session");
+    const payload = await response.json();
+    if (version !== sessionVersion) return;
+    showSession(payload);
+    if (payload.state === "connected") pollSession();
+  } catch {
+    if (version !== sessionVersion) return;
+    sessionUnavailable = true;
+    sessionError = "sessionFail";
+    renderSession();
+    if (sessionStatus?.state === "connected") pollSession();
   }
 }
 
 function pollSession() {
-  if (sessionTimer) clearInterval(sessionTimer);
-  sessionTimer = setInterval(async () => {
-    const response = await fetch("/api/session");
-    const payload = await response.json();
-    showSession(payload);
-    if (payload.state !== "connected" && sessionTimer) {
-      clearInterval(sessionTimer);
-      sessionTimer = 0;
-    }
-  }, 700);
+  clearTimeout(sessionTimer);
+  sessionTimer = setTimeout(readSession, 700);
 }
 
 async function runVirtual(mode) {
@@ -503,26 +1040,394 @@ async function buildGrokLink() {
 document.getElementById("ui-language").addEventListener("change", () => {
   settings.uiLanguage = document.getElementById("ui-language").value;
   applyLanguage();
+  showChoice();
 });
-document.getElementById("provider-orca").addEventListener("change", showProvider);
-document.getElementById("provider-grok").addEventListener("change", showProvider);
+document.getElementById("stt-language").addEventListener("change", () => {
+  settings.sttLanguage = document.getElementById("stt-language").value;
+  showChoice();
+});
+function selectedBotName() {
+  return document.querySelector("input[name=bot]:checked")?.value || sessionChoice.botId;
+}
+
+function renderRoute() {
+  const status = document.getElementById("bot-status");
+  const key = decision.status === "ambiguous" ? "pickChat"
+    : decision.status === "refused" ? "reselect"
+    : decision.status === "route_failed" ? "routeFail"
+    : decision.status && !decision.sendable
+      ? (selectedProvider() === "grok_bot" ? "grokUnavailable" : sessionChoice.botId ? "routeUnavailable" : "")
+      : "";
+  const titles = decision.sendable && sessionChoice.chatId ? (decision.titles || []).join(" · ") : "";
+  status.textContent = key ? say(key) : titles;
+  status.hidden = !status.textContent;
+  document.getElementById("route-refresh").hidden = !key;
+  document.getElementById("ask-send").disabled = !decision.sendable;
+}
+
+async function refreshRoute() {
+  const request = ++routeVersion;
+  const params = new URLSearchParams(sessionChoice);
+  const host = document.getElementById("chat-picks");
+  decision = {};
+  renderRoute();
+  try {
+    const response = await fetch("/api/route?" + params.toString());
+    const payload = await response.json();
+    if (request !== routeVersion) return;
+    decision = response.ok ? payload : { ...payload, status: "route_failed", sendable: false };
+  } catch {
+    if (request !== routeVersion) return;
+    decision = { status: "route_failed", sendable: false };
+  }
+
+  const focused = host.contains(document.activeElement);
+  host.replaceChildren();
+  (decision.chats || []).forEach((chat) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary";
+    button.textContent = chat.title || chat.id;
+    if (chat.title) button.title = chat.id;
+    button.addEventListener("click", () => {
+      sessionChoice.chatId = chat.id;
+      saveChoice();
+    });
+    host.appendChild(button);
+  });
+  document.getElementById("session-decision").textContent = [
+    decision.status, ...(decision.titles || []), decision.error
+  ].filter(Boolean).join(" · ");
+  if (decision.grok) {
+    document.getElementById("grok-reason").textContent = decision.grok.reason || "";
+    document.getElementById("grok-focus").textContent = decision.grok.focused || "";
+  }
+  renderRoute();
+  if (focused) {
+    const status = document.getElementById("bot-status");
+    (host.querySelector("button") || (!status.hidden ? status : document.querySelector('input[name="bot"]:checked')))?.focus();
+  }
+  showChoice();
+}
+
+function saveChoice() {
+  const choice = { ...sessionChoice };
+  const version = ++choiceVersion;
+  routeVersion += 1;
+  decision = {};
+  document.getElementById("ask-send").disabled = true;
+  choicePending = choicePending.then(async () => {
+    try {
+      const response = await postJson("/api/session-choice", choice);
+      if (!response.ok) throw new Error("choice");
+      if (version !== choiceVersion) return;
+      if (document.getElementById("step-retry").dataset.step === "choice") clearStepError();
+      refreshRoute();
+    } catch {
+      if (version !== choiceVersion) return;
+      showStepError("choice", say("actionFail"));
+      refreshRoute();
+    }
+  });
+}
+
+async function selectCharacter(id) {
+  if (choosingCharacter) return;
+  choosingCharacter = true;
+  lastCharacterAttempt = id;
+  const status = document.getElementById("character-status");
+  const retry = document.getElementById("character-retry");
+  const retryFocused = document.activeElement === retry;
+  status.hidden = true;
+  try {
+    const response = await postJson("/api/character", { id });
+    const payload = await response.json();
+    if (!response.ok || payload.ok === false) throw new Error(payload.error);
+    characterChoice = payload.choice?.characterId || id;
+    settings.characterId = characterChoice;
+    uploadPlan = null;
+    document.getElementById("upload-arm").checked = false;
+    retry.hidden = true;
+    updateCharacterPreview();
+    if (retryFocused && [retry, document.body].includes(document.activeElement)) {
+      document.querySelector('#characters [aria-pressed="true"]')?.focus();
+    }
+    showCharacterDetails();
+    showChoice();
+  } catch {
+    status.textContent = say("characterFail");
+    status.hidden = false;
+    retry.hidden = false;
+  } finally {
+    choosingCharacter = false;
+  }
+  if (document.getElementById("upload-settings").open) showUploadPlan();
+}
+
+async function sendAsk() {
+  if (decision.sendable !== true) {
+    showStepError("session", say("routeUnavailable"));
+    return;
+  }
+  await postJson("/api/session-choice", sessionChoice);
+  const response = await postJson("/api/ask", { text: document.getElementById("ask-text").value });
+  const payload = await response.json();
+  document.getElementById("ask-result").textContent = payload.answer || payload.error || "";
+  renderResults();
+  const results = document.getElementById("results");
+  if (!results.hidden) results.open = true;
+  if (payload.choice && payload.choice.characterId) {
+    characterChoice = payload.choice.characterId;
+    settings.characterId = characterChoice;
+  }
+  if (!response.ok || payload.ok === false) {
+    showStepError(payload.retryStep || "ask", payload.error || payload.status || "ask");
+  } else if (document.getElementById("step-retry").dataset.step === "ask") {
+    clearStepError();
+  }
+  showChoice();
+  drawCharacters();
+}
+
+function leaseText(payload) {
+  if ((payload.holder || "voice") !== "voice" || payload.restartedVoice === true) {
+    return "holder=" + (payload.holder || "");
+  }
+  return say("leaseVoice");
+}
+
+function uploadLine(payload, prefix) {
+  const problem = payload.error === "tool setup" ? say("toolSetup") : (payload.error || "");
+  return [
+    prefix,
+    payload.status || payload.character || "",
+    payload.packId || "",
+    "bytes=" + (payload.bytes == null ? "" : payload.bytes),
+    "sha256=" + (payload.sha256 || ""),
+    "path=" + (payload.path || ""),
+    "ptr1=" + (payload.ptr1 || ""),
+    "chip=" + (payload.chip || ""),
+    "port=" + (payload.port || ""),
+    "verified=" + payload.verified,
+    leaseText(payload),
+    "deviceOpened=" + payload.deviceOpened,
+    "openedPort=" + payload.openedPort,
+    "runner=" + (payload.runner || ""),
+    problem,
+    payload.wire || ""
+  ].join(" ");
+}
+
+async function loadUploadPlan() {
+  const id = characterChoice;
+  const response = await fetch("/api/upload-plan?characterId=" + encodeURIComponent(id));
+  const plan = await response.json();
+  if (id !== characterChoice) return;
+  uploadPlan = plan;
+  const node = document.getElementById("upload-plan");
+  const tool = document.getElementById("upload-tool");
+  if (uploadPlan.toolError) {
+    tool.textContent = say("toolSetup");
+    tool.className = "badge error";
+  } else {
+    tool.textContent = "";
+    tool.className = "";
+  }
+  if (!uploadPlan.ok) {
+    node.textContent = "plan " + (uploadPlan.error || "unavailable") + " deviceOpened=false openedPort=false";
+    syncUpload();
+    return;
+  }
+  const extra = uploadPlan.expressions || {};
+  node.textContent = [
+    "plan",
+    uploadPlan.character,
+    uploadPlan.packId,
+    "bytes=" + uploadPlan.bytes,
+    "bound=" + uploadPlan.bound,
+    "sha256=" + uploadPlan.sha256,
+    "path=" + uploadPlan.path,
+    "ptr1=" + uploadPlan.ptr1,
+    "chip=" + uploadPlan.chip,
+    "offset=" + uploadPlan.offset,
+    "smile=" + (extra.smile || 0),
+    "emphasis=" + (extra.emphasis || 0),
+    "runner=" + uploadPlan.runner,
+    "deviceWriteArmed=" + uploadPlan.deviceWriteArmed,
+    "deviceOpened=false"
+  ].join(" ");
+  syncUpload();
+}
+
+async function uploadPack() {
+  lastUploadAction = "dry-run";
+  const response = await postJson("/api/upload", { confirm: true, characterId: characterChoice });
+  const payload = await response.json();
+  const node = document.getElementById("upload-result");
+  if (payload.choice && payload.choice.characterId) {
+    characterChoice = payload.choice.characterId;
+    settings.characterId = characterChoice;
+  }
+  if (!response.ok || payload.ok === false) {
+    node.textContent = "dry-run " + (payload.error || "flash failed") + " openedPort=" + payload.openedPort + " deviceOpened=false retry=" + (payload.retryStep || "upload");
+    showStepError(payload.retryStep || "upload", payload.error || "flash failed");
+    showChoice();
+    return;
+  }
+  if (document.getElementById("step-retry").dataset.step === "upload") clearStepError();
+  node.textContent = "dry-run " + payload.character + " " + payload.bytes + " openedPort=" + payload.openedPort + " deviceOpened=false handoff=" + payload.handoff + " verified=" + payload.verified + " holder=" + payload.holder + " " + (payload.wire || "");
+  showChoice();
+}
+
+async function writePack() {
+  lastUploadAction = "write";
+  const node = document.getElementById("upload-result");
+  if (!document.getElementById("upload-arm").checked) {
+    node.textContent = "confirm required openedPort=false deviceOpened=false verified=false";
+    showStepError("upload", "confirm required");
+    return;
+  }
+  if (!uploadPlan || uploadPlan.ok !== true || uploadPlan.character !== characterChoice) {
+    node.textContent = "pack id openedPort=false deviceOpened=false";
+    showStepError("upload", "pack id");
+    return;
+  }
+  const port = document.getElementById("upload-port").value.trim();
+  const response = await postJson("/api/upload", {
+    confirm: true,
+    action: "write",
+    characterId: characterChoice,
+    packId: uploadPlan.packId,
+    sha256: uploadPlan.sha256,
+    port: port,
+    matchPort: port
+  });
+  const payload = await response.json();
+  if (payload.choice && payload.choice.characterId) {
+    characterChoice = payload.choice.characterId;
+    settings.characterId = characterChoice;
+  }
+  node.textContent = uploadLine(payload, payload.ok ? "write" : "write-failed");
+  if (!response.ok || payload.ok === false) {
+    showStepError(payload.retryStep || "upload", payload.error || payload.status || "flash failed");
+    showChoice();
+    return;
+  }
+  if (document.getElementById("step-retry").dataset.step === "upload") clearStepError();
+  showChoice();
+}
+
+async function retryStep() {
+  const step = document.getElementById("step-retry").dataset.step;
+  if (step === "session") return refreshRoute();
+  if (step === "choice") return saveChoice();
+  if (step === "character-list") return initializeCharacters();
+  if (step === "port-list") return initializePorts();
+  if (step === "load") return initialize();
+  if (step === "ask") return sendAsk();
+  if (step === "upload") return lastUploadAction === "write" ? writePack() : uploadPack();
+}
+
+for (const input of document.querySelectorAll("input[name=provider]")) {
+  input.addEventListener("change", () => {
+    showProvider();
+    sessionChoice.provider = selectedProvider();
+    sessionChoice.chatId = "";
+    saveChoice();
+  });
+}
 document.getElementById("save-settings").addEventListener("click", saveSettings);
 document.getElementById("stt-probe").addEventListener("click", probe);
-document.getElementById("bot-refresh").addEventListener("click", refreshBots);
+document.getElementById("bot-refresh").addEventListener("click", async () => {
+  await refreshBots();
+  await refreshRoute();
+});
 document.getElementById("bot-search").addEventListener("input", drawBots);
+document.getElementById("bot-list").addEventListener("change", () => {
+  sessionChoice.botId = selectedBotName();
+  sessionChoice.chatId = "";
+  saveChoice();
+});
+
+document.getElementById("route-refresh").addEventListener("click", refreshRoute);
+document.getElementById("ask-send").addEventListener("click", sendAsk);
+document.getElementById("upload-confirm").addEventListener("click", uploadPack);
+document.getElementById("upload-write").addEventListener("click", writePack);
+document.getElementById("upload-arm").addEventListener("change", syncUpload);
+document.getElementById("step-retry").addEventListener("click", retryStep);
+document.getElementById("grok-id").addEventListener("change", () => {
+  sessionChoice.grokBotId = document.getElementById("grok-id").value.trim();
+  saveChoice();
+});
 document.getElementById("virtual-speak").addEventListener("click", () => runVirtual("speak"));
 document.getElementById("virtual-error").addEventListener("click", () => runVirtual("error"));
 document.getElementById("grok-open").addEventListener("click", buildGrokLink);
 document.getElementById("session-start").addEventListener("click", startSession);
 document.getElementById("session-stop").addEventListener("click", stopSession);
-
-loadSettings().then(() => {
-  document.body.hidden = false;
-  return Promise.all([refreshBots(), loadGrok(), loadCharacters(), loadPorts()]);
-}).catch((error) => {
-  document.body.hidden = false;
-  document.getElementById("save-state").textContent = String(error);
+document.getElementById("session-approve").addEventListener("click", () => {
+  changeSession("arm", { autoSend: sessionStatus?.autoSend !== true });
 });
+document.getElementById("session-retry").addEventListener("click", () => {
+  clearTimeout(sessionTimer);
+  readSession();
+});
+document.getElementById("character-retry").addEventListener("click", () => selectCharacter(lastCharacterAttempt));
+document.getElementById("diag-settings").addEventListener("toggle", showCharacterDetails);
+document.getElementById("upload-settings").addEventListener("toggle", (event) => {
+  if (event.currentTarget.open) showUploadPlan();
+});
+
+function showUploadPlan() {
+  loadUploadPlan().catch(() => {
+    document.getElementById("upload-plan").textContent = say("actionFail");
+  });
+}
+
+async function initializeCharacters() {
+  try {
+    await loadCharacters();
+    if (document.getElementById("step-retry").dataset.step === "character-list") clearStepError();
+  } catch {
+    characters = [];
+    drawCharacters();
+    showStepError("character-list", say("characterLoadFail"));
+  }
+}
+
+async function initializePorts() {
+  try {
+    await loadPorts();
+    if (document.getElementById("step-retry").dataset.step === "port-list") clearStepError();
+  } catch {
+    showStepError("port-list", lang() === "en" ? "Could not find ports. You can type a port." : "포트 목록을 읽지 못했어요. 포트를 직접 입력할 수 있어요.");
+  }
+}
+
+async function initialize() {
+  if (document.getElementById("step-retry").dataset.step === "load") clearStepError();
+  try {
+    await loadSettings();
+    characterChoice = settings.characterId || "poteto";
+    sessionChoice.provider = settings.provider || "orca_bots";
+    sessionChoice.botId = settings.botId || "";
+    sessionChoice.grokBotId = settings.grokBotId || "";
+    await restorePair();
+  } catch {
+    showStepError("load", say("actionFail"));
+  }
+  applyLanguage();
+  document.body.hidden = false;
+  await Promise.all([
+    readSession(),
+    initializePorts(),
+    initializeCharacters(),
+    loadGrok().catch(() => {}),
+    refreshBots().then(refreshRoute)
+  ]);
+}
+
+initialize();
+
 </script>
 </body>
 </html>

@@ -8,6 +8,7 @@ Start does not send. Stop does not write a late speak cue.
 """
 
 import json
+import msvcrt
 import os
 import subprocess
 import sys
@@ -69,6 +70,9 @@ def _blank_status():
         "dropped": 0,
         "autoSend": False,
         "pid": 0,
+        "capture": None,
+        "hear": "",
+        "heard": "",
     }
 
 
@@ -88,16 +92,74 @@ class Supervisor:
         self.ask_env = None
         self.virtual_cap = 65536
         self.ask_timeout = 120
+        self._leased_port = ""
+        self._hear_gen = 0
+        self._live_hear = ""
+        self._live_heard = ""
+
+    def _drop_lease(self):
+        port = self._leased_port
+        self._leased_port = ""
+        if not port:
+            return
+        import gui_flash
+
+        gui_flash.voice_release(port)
 
     def status(self):
         with self.lock:
             current = _read_json(self.status_path) if self.status_path else None
+            hear = self._live_hear
+            heard = self._live_heard
         if not isinstance(current, dict):
-            return _blank_status()
-        base = _blank_status()
-        base.update(current)
-        base["autoSend"] = False
+            base = _blank_status()
+        else:
+            base = _blank_status()
+            base.update(current)
+        base["hear"] = hear
+        base["heard"] = heard
         return base
+
+    def _read_hear(self, read_fd, generation):
+        """One JSON line per phase. A late line from the previous pipe is ignored."""
+        pending = b""
+        try:
+            while True:
+                chunk = os.read(read_fd, 4096)
+                if not chunk:
+                    break
+                pending += chunk
+                while b"\n" in pending:
+                    raw, pending = pending.split(b"\n", 1)
+                    self._accept_hear(raw, generation)
+            if pending.strip():
+                self._accept_hear(pending, generation)
+        except OSError:
+            return
+        finally:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+    def _accept_hear(self, raw, generation):
+        try:
+            frame = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return
+        if not isinstance(frame, dict) or frame.get("g") != generation:
+            return
+        phase = frame.get("p")
+        if phase not in ("transcribing", "ready", "failed"):
+            return
+        text = frame.get("t") if phase == "ready" else ""
+        if not isinstance(text, str):
+            text = ""
+        with self.lock:
+            if self._hear_gen != generation:
+                return
+            self._live_hear = phase
+            self._live_heard = text
 
     def offer(self, data):
         with self.lock:
@@ -109,57 +171,121 @@ class Supervisor:
             handle.write(data)
 
     def start(self, pinned):
+        import gui_onboard
+        import gui_flash
+
+        try:
+            chat_id = gui_onboard.clean_chat_id(pinned.get("chatId"))
+        except ValueError as exc:
+            current = self.status()
+            current["state"] = "failed"
+            current["error"] = str(exc)
+            current["accepted"] = False
+            return current
+        port = pinned["port"]
         with self.lock:
             if self.proc is not None and self.proc.poll() is None:
                 current = self.status()
                 current["error"] = "session already running"
                 current["accepted"] = False
                 return current
-            folder = Path(tempfile.mkdtemp(prefix="potetobot-session-"))
-            dest = folder / "session-dest.json"
-            bot_id = pinned["botId"] if pinned["provider"] == "orca_bots" else pinned.get("grokBotId") or ""
-            dest.write_text(
-                json.dumps({"provider": pinned["provider"], "botId": bot_id}, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            status_path = folder / "status.json"
-            stop_path = folder / "stop"
-            rx_path = folder / "rx.bin"
-            rx_path.write_bytes(b"")
-            spec = {
-                "port": pinned["port"],
-                "provider": pinned["provider"],
-                "botId": bot_id,
-                "sttLanguage": pinned["sttLanguage"],
-                "destination": str(dest),
-                "status": str(status_path),
-                "stop": str(stop_path),
-                "rx": str(rx_path),
-                "virtual": bool(self.use_virtual),
-                "rxCap": int(self.virtual_cap),
-                "probe": bool(self.probe),
-                "transcripts": list(self.transcripts or []),
-                "ask": list(self.ask_cmd or [str(mvp_host.ASK)]),
-                "askEnv": dict(self.ask_env or {}),
-                "askTimeout": int(self.ask_timeout),
-                "whisper": str(folder / "whisper.jsonl"),
-            }
-            spec_path = folder / "spec.json"
-            _write_json(spec_path, spec)
-            env = os.environ.copy()
-            env.pop("POTETOBOT_PORT", None)
-            log_path = folder / "child.log"
-            log_handle = open(log_path, "ab")
+            holder = gui_flash.voice_reserve(port)
+            if holder:
+                current = _blank_status()
+                current["state"] = "failed"
+                current["port"] = port
+                current["error"] = "port busy"
+                current["accepted"] = False
+                return current
+            self._leased_port = port
+            log_handle = None
             try:
-                proc = subprocess.Popen(
-                    [sys.executable, str(Path(__file__).resolve()), "--child", str(spec_path)],
-                    cwd=str(ROOT),
-                    env=env,
-                    stdout=log_handle,
-                    stderr=log_handle,
+                folder = Path(tempfile.mkdtemp(prefix="potetobot-session-"))
+                dest = folder / "session-dest.json"
+                bot_id = pinned["botId"] if pinned["provider"] == "orca_bots" else pinned.get("grokBotId") or ""
+                dest.write_text(
+                    json.dumps({"provider": pinned["provider"], "botId": bot_id}, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
                 )
+                status_path = folder / "status.json"
+                stop_path = folder / "stop"
+                rx_path = folder / "rx.bin"
+                rx_path.write_bytes(b"")
+                send_arm = folder / "send-arm"
+                send_arm.write_text("1\n" if pinned.get("autoSend") is True else "0\n", encoding="utf-8")
+                ask_env = dict(self.ask_env or {})
+                ask_env.pop("POTETOBOT_CHAT_ID", None)
+                ask_env.pop("POTETOBOT_PORT", None)
+                if pinned["provider"] == "orca_bots" and chat_id:
+                    ask_env["POTETOBOT_CHAT_ID"] = chat_id
+                spec = {
+                    "port": pinned["port"],
+                    "provider": pinned["provider"],
+                    "botId": bot_id,
+                    "sttLanguage": pinned["sttLanguage"],
+                    "destination": str(dest),
+                    "status": str(status_path),
+                    "stop": str(stop_path),
+                    "rx": str(rx_path),
+                    "virtual": bool(self.use_virtual),
+                    "rxCap": int(self.virtual_cap),
+                    "probe": bool(self.probe),
+                    "transcripts": list(self.transcripts or []),
+                    "ask": list(self.ask_cmd or [str(mvp_host.ASK)]),
+                    "askEnv": ask_env,
+                    "askTimeout": int(self.ask_timeout),
+                    "whisper": str(folder / "whisper.jsonl"),
+                    "autoSend": pinned.get("autoSend") is True,
+                    "sendArm": str(send_arm),
+                }
+                read_fd, write_fd = os.pipe()
+                try:
+                    write_handle = msvcrt.get_osfhandle(write_fd)
+                    os.set_handle_inheritable(write_handle, True)
+                    self._hear_gen += 1
+                    generation = self._hear_gen
+                    self._live_hear = ""
+                    self._live_heard = ""
+                    spec["hearWrite"] = int(write_handle)
+                    spec["hearGen"] = generation
+                    spec_path = folder / "spec.json"
+                    _write_json(spec_path, spec)
+                    env = os.environ.copy()
+                    env.pop("POTETOBOT_PORT", None)
+                    env.pop("POTETOBOT_CHAT_ID", None)
+                    log_path = folder / "child.log"
+                    log_handle = open(log_path, "ab")
+                    startup = subprocess.STARTUPINFO()
+                    startup.lpAttributeList = {"handle_list": [int(write_handle)]}
+                    proc = subprocess.Popen(
+                        [sys.executable, str(Path(__file__).resolve()), "--child", str(spec_path)],
+                        cwd=str(ROOT),
+                        env=env,
+                        stdout=log_handle,
+                        stderr=log_handle,
+                        startupinfo=startup,
+                    )
+                    os.close(write_fd)
+                    write_fd = None
+                    threading.Thread(
+                        target=self._read_hear,
+                        args=(read_fd, generation),
+                        name="poteto-hear",
+                        daemon=True,
+                    ).start()
+                    read_fd = None
+                finally:
+                    if write_fd is not None:
+                        os.close(write_fd)
+                    if read_fd is not None:
+                        os.close(read_fd)
+            except Exception:
+                self._leased_port = ""
+                gui_flash.voice_release(port)
+                raise
             finally:
-                log_handle.close()
+                if log_handle is not None:
+                    log_handle.close()
             self.proc = proc
             self.child_log = log_path
             self.folder = folder
@@ -167,6 +293,15 @@ class Supervisor:
             self.stop_path = stop_path
             self.rx_path = rx_path
             self.dest_path = dest
+        def settle(current):
+            if current.get("state") != "connected":
+                if proc.poll() is None:
+                    self.stop()
+                else:
+                    self._drop_lease()
+            current["accepted"] = True
+            return current
+
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
             current = self.status()
@@ -176,8 +311,7 @@ class Supervisor:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         pass
-                current["accepted"] = True
-                return current
+                return settle(current)
             if proc.poll() is not None:
                 break
             time.sleep(0.02)
@@ -185,8 +319,7 @@ class Supervisor:
         if current["state"] == "stopped" and not current["error"]:
             current["state"] = "failed"
             current["error"] = "session did not report status"
-        current["accepted"] = True
-        return current
+        return settle(current)
 
     def stop(self):
         with self.lock:
@@ -196,6 +329,7 @@ class Supervisor:
             current = self.status()
             if current["state"] == "connected":
                 current["state"] = "stopped"
+            self._drop_lease()
             return current
         Path(stop_path).write_text("stop\n", encoding="utf-8")
         try:
@@ -206,19 +340,61 @@ class Supervisor:
             current = self.status()
             current["state"] = "failed"
             current["error"] = current["error"] or "stop timed out"
+            self._drop_lease()
             return current
+        self._drop_lease()
+        return self.status()
+
+    def set_auto_send(self, enabled):
+        """Explicit approval only. Missing or non-boolean values never reach here."""
+        with self.lock:
+            proc = self.proc
+            folder = self.folder
+        if proc is None or proc.poll() is not None or folder is None:
+            current = self.status()
+            current["accepted"] = False
+            current["error"] = "session not running"
+            return current
+        path = Path(folder) / "send-arm"
+        path.write_text("1\n" if enabled is True else "0\n", encoding="utf-8")
         return self.status()
 
 
 def _publish(path, box, lock):
+    """The phase word may be saved. The utterance text is not."""
     with lock:
         payload = dict(box)
         payload["cues"] = list(box["cues"])
+        payload["heard"] = ""
     _write_json(path, payload)
+
+
+def _inherit_hear(spec):
+    handle = spec.get("hearWrite")
+    if not isinstance(handle, int) or handle <= 0:
+        return None
+    return msvcrt.open_osfhandle(handle, os.O_APPEND | os.O_BINARY)
+
+
+def _write_hear(fd, generation, phase, text):
+    if fd is None or not isinstance(generation, int):
+        return
+    if phase not in ("transcribing", "ready", "failed"):
+        return
+    body = json.dumps(
+        {"g": generation, "p": phase, "t": text if phase == "ready" and isinstance(text, str) else ""},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    try:
+        os.write(fd, body.encode("utf-8") + b"\n")
+    except OSError:
+        return
 
 
 def _child(spec):
     os.environ.pop("POTETOBOT_PORT", None)
+    os.environ.pop("POTETOBOT_CHAT_ID", None)
     status_path = Path(spec["status"])
     stop_path = Path(spec["stop"])
     box = _blank_status()
@@ -231,22 +407,33 @@ def _child(spec):
             "opener": "virtual" if spec.get("virtual") else "win32",
             "rxCap": int(spec.get("rxCap") or 0),
             "pid": os.getpid(),
+            "autoSend": False,
         }
     )
+
+    def read_arm():
+        path = Path(spec.get("sendArm") or "")
+        try:
+            return path.is_file() and path.read_text(encoding="utf-8").strip() == "1"
+        except OSError:
+            return False
     lock = threading.Lock()
     done = threading.Event()
     link = None
+    hear_fd = None
 
     def stopped():
         return stop_path.is_file()
 
     try:
+        hear_fd = _inherit_hear(spec)
         if spec.get("virtual"):
             kernel = mvp_host.BoundedKernel(int(spec.get("rxCap") or 65536))
             link = mvp_host.SerialLink(kernel, 7)
             link.kernel_ref = kernel
         else:
             link = mvp_host.open_serial(spec["port"])
+        box["autoSend"] = read_arm()
         box["state"] = "connected"
         box["handle"] = int(link.handle) if link.handle is not None else None
         _publish(status_path, box, lock)
@@ -284,6 +471,7 @@ def _child(spec):
                 with lock:
                     if box["state"] in ("failed", "stopped"):
                         return
+                    box["autoSend"] = read_arm()
                     box["cues"] = bytes(link.sent).decode("utf-8", "replace").splitlines()
                     if spec.get("virtual"):
                         box["dropped"] = kernel.dropped
@@ -298,7 +486,37 @@ def _child(spec):
         transcripts = list(spec.get("transcripts") or [])
         whisper_path = Path(spec["whisper"])
 
+        def on_hear(phase, text):
+            with lock:
+                box["hear"] = phase
+                box["heard"] = ""
+            _write_hear(hear_fd, spec.get("hearGen"), phase, text)
+
+        def on_capture(utt, pcm, receipt, timing):
+            receipt = receipt or {}
+            timing = timing or {}
+            with lock:
+                box["capture"] = {
+                    "utt": utt,
+                    "bytes": len(pcm),
+                    "seconds": round(len(pcm) / 2 / 16000, 3),
+                    "frames": receipt.get("frames"),
+                    "endSeen": bool(receipt.get("endSeen")),
+                    "cut": bool(receipt.get("cut")),
+                    "releaseSeen": bool(timing.get("releaseSeen")),
+                    "releaseToEnd": timing.get("releaseToEnd"),
+                    "fault": "",
+                    "repeatRetry": "",
+                }
+
+        def remember_whisper(elapsed):
+            with lock:
+                current = box.get("capture") or {}
+                current["whisperSeconds"] = round(elapsed, 3)
+                box["capture"] = current
+
         def transcribe_fn(pcm, language=spec["sttLanguage"]):
+            started = time.monotonic()
             if spec.get("probe"):
                 import gui_virtual
 
@@ -306,17 +524,29 @@ def _child(spec):
                 if transcripts:
                     model.transcribe = _scripted(model, transcripts)
                 text = mvp_host.transcribe(pcm, language=language, model=model)
+                elapsed = time.monotonic() - started
                 record = {
                     "language": None if model.kwargs is None else model.kwargs.get("language"),
                     "fp16": None if model.kwargs is None else model.kwargs.get("fp16"),
                     "temperature": None if model.kwargs is None else model.kwargs.get("temperature"),
                     "samples": model.samples,
-                    "text": text,
+                    "whisperSeconds": round(elapsed, 3),
                 }
                 with whisper_path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(record) + "\n")
+                remember_whisper(elapsed)
                 return text
-            return mvp_host.transcribe(pcm, language=language)
+            heard = mvp_host.hear(pcm, language=language)
+            elapsed = time.monotonic() - started
+            with lock:
+                current = box.get("capture") or {}
+                current["fault"] = heard.get("fault") or ""
+                current["repeatRetry"] = heard.get("repeatRetry") or ""
+                current["whisperSeconds"] = round(elapsed, 3)
+                box["capture"] = current
+            if heard.get("fault") == "stt-repeat":
+                mvp_host.emit_line(f"audio stt-repeat {spec.get('sttLanguage')}")
+            return heard.get("text") or ""
 
         try:
             mvp_host.run_session(
@@ -328,6 +558,10 @@ def _child(spec):
                 ask_timeout=int(spec.get("askTimeout") or 120),
                 should_stop=stopped,
                 ask_env=spec.get("askEnv") or None,
+                on_capture=on_capture,
+                auto_send=False,
+                send_enabled=read_arm,
+                on_hear=on_hear,
             )
         except SystemExit as exc:
             with lock:
@@ -355,6 +589,11 @@ def _child(spec):
             box["error"] = f"{type(exc).__name__}: {exc}"
             box["handle"] = None
     finally:
+        if hear_fd is not None:
+            try:
+                os.close(hear_fd)
+            except OSError:
+                pass
         done.set()
         time.sleep(0.12)
         if link is not None:
@@ -384,6 +623,14 @@ def _scripted(model, transcripts):
 
 
 def child_main(spec_path):
+    marker = os.environ.get("PYTHONIOENCODING", "").strip()
+    if marker:
+        try:
+            sys.stdout.write("child-io " + marker.split(":", 1)[0] + "\n")
+            sys.stdout.flush()
+        except UnicodeEncodeError:
+            pass
+    mvp_host.survive_stdio()
     spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
     try:
         _child(spec)
@@ -589,18 +836,53 @@ def prove_session(server, request, check):
     check(status == 403 and rejected.get("error") == "origin", f"origin {status} {rejected}")
     check(supervisor.proc is None, "origin spawned a session")
 
-    arm(log_path, [], False, 5)
     status, _ctype, raw = post("/api/session/start", {
-        "port": "COM99",
+        "port": "",
         "provider": "orca_bots",
         "botId": "Poteto",
         "grokBotId": "",
         "sttLanguage": "en",
     })
-    opened = json.loads(raw.decode("utf-8"))
-    check(opened.get("state") == "failed" and "serial open failed" in opened.get("error", ""), f"missing port {opened}")
-    check(opened.get("handle") is None and opened.get("autoSend") is False, f"missing handle {opened}")
-    check(band_sends(log_path) == [], "missing port asked")
+    rejected = json.loads(raw.decode("utf-8"))
+    check(status == 400 and rejected.get("error") == "port", f"invalid port {status} {rejected}")
+    check(supervisor.proc is None and band_sends(log_path) == [], "invalid port started a session")
+
+    hold_log = folder / "hold.jsonl"
+    arm(hold_log, ["held-one", "held-two"], True, 8)
+    status, _ctype, raw = post("/api/session/start", {
+        "port": "VIRTUAL",
+        "provider": "orca_bots",
+        "botId": "Poteto",
+        "grokBotId": "",
+        "sttLanguage": "ko",
+        "autoSend": False,
+    })
+    held = json.loads(raw.decode("utf-8"))
+    check(held.get("state") == "connected" and held.get("autoSend") is False, f"hold start {held.get('state')} {held.get('autoSend')}")
+    audio = mvp_host.aud_stream(bytes([1, 2, 3, 4]))
+    supervisor.offer(b"KEY3 release 1\n" + audio)
+    held_done = _wait_status(supervisor, lambda row: any(line.endswith("idle") for line in row.get("cues") or []), 8)
+    hold_cues = held_done.get("cues") or []
+    check(band_sends(hold_log) == [], "hold asked")
+    check(any(line.endswith("idle") for line in hold_cues), "hold idle")
+    check(not any(line.endswith("prepare") or "speak" in line for line in hold_cues), "hold sent a cue")
+    cap = held_done.get("capture") or {}
+    check("text" not in cap and "transcript" not in cap and "diagnostic" not in cap, "hold capture text")
+    wire = cap.get("releaseToEnd")
+    heard_s = cap.get("whisperSeconds")
+    check(isinstance(wire, (int, float)) and isinstance(heard_s, (int, float)), "hold times missing")
+    status, _ctype, raw = post("/api/session/arm", {"autoSend": "true"})
+    rejected_arm = json.loads(raw.decode("utf-8"))
+    check(status == 400 and rejected_arm.get("error") == "autoSend", f"string arm {status}")
+    check(supervisor.status().get("autoSend") is False, "string arm opened send")
+    status, _ctype, raw = post("/api/session/arm", {"autoSend": True})
+    check(status == 200, f"arm http {status}")
+    armed = _wait_status(supervisor, lambda row: row.get("autoSend") is True, 2)
+    check(armed.get("autoSend") is True, "arm flag")
+    supervisor.offer(audio)
+    _wait_status(supervisor, lambda row: any("speak" in line for line in row.get("cues") or []), 8)
+    check(len(band_sends(hold_log)) == 1, "approved ask count")
+    post("/api/session/stop", {})
 
     arm(log_path, ["hello-band", "hello-two"], True, 8)
     status, _ctype, raw = post("/api/session/start", {
@@ -609,10 +891,11 @@ def prove_session(server, request, check):
         "botId": "Poteto",
         "grokBotId": "",
         "sttLanguage": "en",
+        "autoSend": True,
     })
     started = json.loads(raw.decode("utf-8"))
     check(status == 200 and started.get("state") == "connected" and started.get("handle") == 7, f"start {status} {started}")
-    check(started.get("opener") == "virtual" and started.get("autoSend") is False, f"opener {started}")
+    check(started.get("opener") == "virtual" and started.get("autoSend") is True, f"opener {started}")
     check("POTETOBOT_PORT" not in (supervisor.proc.args if False else os.environ) or os.environ.get("POTETOBOT_PORT", "") == "", "parent port env")
     dest_bytes = supervisor.dest_path.read_bytes()
     check(b'"botId": "Poteto"' in dest_bytes or b'"botId":"Poteto"' in dest_bytes, dest_bytes.decode("utf-8"))
@@ -662,6 +945,7 @@ def prove_session(server, request, check):
         "botId": "",
         "grokBotId": "",
         "sttLanguage": "ko",
+        "autoSend": True,
     })
     empty = json.loads(raw.decode("utf-8"))
     check(empty.get("state") == "connected", f"empty start {empty}")
@@ -680,6 +964,7 @@ def prove_session(server, request, check):
         "botId": "Poteto",
         "grokBotId": "fromshare",
         "sttLanguage": "ko",
+        "autoSend": True,
     })
     grok = json.loads(raw.decode("utf-8"))
     check(grok.get("state") == "connected", f"grok start {grok}")
@@ -697,6 +982,7 @@ def prove_session(server, request, check):
         "botId": "Poteto",
         "grokBotId": "",
         "sttLanguage": "ko",
+        "autoSend": True,
     })
     slow = json.loads(raw.decode("utf-8"))
     check(slow.get("state") == "connected", f"slow start {slow}")
@@ -718,6 +1004,7 @@ def prove_session(server, request, check):
         "botId": "Poteto",
         "grokBotId": "",
         "sttLanguage": "ko",
+        "autoSend": True,
     })
     again = json.loads(raw.decode("utf-8"))
     check(again.get("state") == "connected", f"recover start {again}")
@@ -728,6 +1015,27 @@ def prove_session(server, request, check):
     check(rows and rows[-1].get("language") == "ko", f"recover language {rows}")
     check(any("speak band-answer" in line for line in recovered.get("cues") or []), f"recover cue {recovered}")
     post("/api/session/stop", {})
+
+    for code in ("zh", "ja"):
+        lang_log = folder / f"{code}.jsonl"
+        arm(lang_log, [f"{code}-band"], True, 8)
+        status, _ctype, raw = post("/api/session/start", {
+            "port": "VIRTUAL",
+            "provider": "orca_bots",
+            "botId": "Poteto",
+            "grokBotId": "",
+            "sttLanguage": code,
+            "autoSend": True,
+        })
+        started_lang = json.loads(raw.decode("utf-8"))
+        check(status == 200 and started_lang.get("state") == "connected", f"{code} start {status} {started_lang}")
+        supervisor.offer(audio)
+        _wait_status(supervisor, lambda row: any("speak band-answer" in line for line in row.get("cues") or []), 8)
+        rows = [json.loads(line) for line in (Path(supervisor.folder) / "whisper.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        check(len(rows) == 1 and rows[0].get("language") == code and rows[0].get("fp16") is False and rows[0].get("temperature") == 0, f"{code} whisper {rows}")
+        sends = band_sends(lang_log)
+        check(len(sends) == 1 and sends[0].get("body", "").strip() == f"{code}-band", f"{code} ask {sends}")
+        post("/api/session/stop", {})
 
     fail_log = folder / "fail.jsonl"
     arm(fail_log, ["hello-band"], True, 5)

@@ -61,6 +61,28 @@ static int enqueue_line(const char *line, void *ctx) {
     return 0;
 }
 
+static void adopt_available_face(void) {
+    static const char *candidates[] = {"poteto", "sunny", "grok", "A1"};
+    size_t i;
+
+    if (poteto_frame_count(s_character, s_expression) > 0) {
+        return;
+    }
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (poteto_frame_count(candidates[i], s_expression) > 0) {
+            snprintf(s_character, sizeof(s_character), "%s", candidates[i]);
+            return;
+        }
+    }
+    for (i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (poteto_frame_count(candidates[i], "idle") > 0) {
+            snprintf(s_character, sizeof(s_character), "%s", candidates[i]);
+            snprintf(s_expression, sizeof(s_expression), "idle");
+            return;
+        }
+    }
+}
+
 static void draw_current(void) {
     poteto_frame_t frame;
     const uint8_t *payload = NULL;
@@ -72,6 +94,7 @@ static void draw_current(void) {
     if (s_draw_lock == NULL || xSemaphoreTake(s_draw_lock, pdMS_TO_TICKS(200)) != pdTRUE) {
         return;
     }
+    adopt_available_face();
     elapsed_ms = (int)((esp_timer_get_time() - s_started_us) / 1000);
     if (poteto_frame_at(s_character, s_expression, elapsed_ms, &frame) != 0) {
         xSemaphoreGive(s_draw_lock);
@@ -124,10 +147,15 @@ static void apply_selection(const char *line) {
 
 static void show_companion(const char *expression, int push_bubble, const char *text) {
     char ack[64];
+    char voiced[16];
     int ack_len;
 
     if (s_draw_lock != NULL && xSemaphoreTake(s_draw_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
-        snprintf(s_character, sizeof(s_character), "poteto");
+        if (poteto_voice_character(expression, voiced, sizeof(voiced)) == 0) {
+            snprintf(s_character, sizeof(s_character), "%s", voiced);
+        } else {
+            adopt_available_face();
+        }
         snprintf(s_expression, sizeof(s_expression), "%s", expression);
         s_started_us = esp_timer_get_time();
         xSemaphoreGive(s_draw_lock);
@@ -135,7 +163,7 @@ static void show_companion(const char *expression, int push_bubble, const char *
     if (push_bubble && text != NULL && text[0] != '\0') {
         poteto_bubble_push("answer", text);
     }
-    ack_len = snprintf(ack, sizeof(ack), "ACK poteto %s\n", expression);
+    ack_len = snprintf(ack, sizeof(ack), "ACK %s %s\n", s_character, expression);
     if (ack_len > 0) {
         (void)enqueue_line(ack, NULL);
     }
@@ -194,8 +222,9 @@ static void capture_task(void *arg) {
     while (1) {
         while (s_cue_q != NULL && xQueueReceive(s_cue_q, cue, 0) == pdTRUE) {
             poteto_companion *board = poteto_companion_board();
-            if (poteto_companion_cue(board, cue) == 0) {
-                show_companion(board->expression, board->bubble_set, board->bubble);
+            int append = 0;
+            if (poteto_companion_apply(board, cue, &append) == 0) {
+                show_companion(board->expression, append, board->bubble);
             }
         }
         poteto_key3_service(enqueue_line, NULL);

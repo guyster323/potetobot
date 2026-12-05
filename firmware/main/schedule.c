@@ -27,7 +27,8 @@ static const poteto_expr_info_t k_expressions[] = {
 };
 
 static int known_character(const char *character) {
-    return strcmp(character, "poteto") == 0 || strcmp(character, "sunny") == 0;
+    return strcmp(character, "poteto") == 0 || strcmp(character, "sunny") == 0
+        || strcmp(character, "grok") == 0 || strcmp(character, "A1") == 0;
 }
 
 static const poteto_expr_info_t *find_expression(const char *expression) {
@@ -38,6 +39,33 @@ static const poteto_expr_info_t *find_expression(const char *expression) {
         }
     }
     return NULL;
+}
+
+int poteto_voice_character(const char *expression, char *out, size_t cap) {
+    static const char *faces[] = {"poteto", "sunny", "grok", "A1"};
+    size_t i;
+
+    if (expression == NULL || out == NULL || cap < 2) {
+        return -1;
+    }
+    if (poteto_frame_count("poteto", expression) > 0) {
+        snprintf(out, cap, "poteto");
+        return 0;
+    }
+    for (i = 0; i < sizeof(faces) / sizeof(faces[0]); i++) {
+        if (poteto_frame_count(faces[i], expression) > 0) {
+            snprintf(out, cap, "%s", faces[i]);
+            return 0;
+        }
+    }
+    for (i = 0; i < sizeof(faces) / sizeof(faces[0]); i++) {
+        if (poteto_frame_count(faces[i], "idle") > 0) {
+            snprintf(out, cap, "%s", faces[i]);
+            return 0;
+        }
+    }
+    out[0] = '\0';
+    return -1;
 }
 
 int poteto_frame_at(const char *character, const char *expression, int time_ms, poteto_frame_t *out) {
