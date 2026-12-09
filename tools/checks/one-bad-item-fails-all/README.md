@@ -13,6 +13,10 @@ PB-1(`host/peer_main.c`의 512바이트 `fgets`), PB-3(`host/channel.c`의 `pote
 
 저장소 루트에서 실행합니다. 다른 위치의 저장소를 검사하려면 경로를 인자로 줍니다.
 
+**인자를 주지 않으면 검사하는 저장소:** 현재 디렉터리가 potetobot 저장소이면 현재 디렉터리를 검사합니다. 그렇지 않으면 **스크립트가 들어 있는 저장소**를 검사합니다(현재 디렉터리가 아님). 예를 들어 다른 저장소의 하위 폴더에서 이 스크립트를 절대 경로로 부르면, 그 폴더가 아니라 스크립트가 있는 저장소를 검사합니다. 검사한 저장소는 출력의 `repo:` 줄에 나옵니다.
+
+종료 코드 2(ERROR)는 준비 단계 실패(컴파일 실패, 도구 없음, 잘못된 경로)에서도 `SUMMARY: ERROR, could not decide (exit 2)` 줄을 출력합니다. `dup_detect.py`는 검사한 파일이 0개이면 `No candidates`가 아니라 `ERROR`를 출력하고 종료 코드 2로 끝납니다. 저장소가 `build/` 같은 이름의 폴더 아래에 있어도 저장소 안의 파일은 검사합니다.
+
     bash tools/checks/one-bad-item-fails-all/repro_check.sh [REPO]
     python3 tools/checks/one-bad-item-fails-all/dup_detect.py [REPO]
     python3 tools/checks/one-bad-item-fails-all/test_dup_detect.py
@@ -27,7 +31,7 @@ PB-8 프로브는 Windows 전용(`_WIN32` 분기)인 정적 함수 `fill_chat` /
 ## 종료 코드
 
 - `repro_check.sh`: 0 = 이 유형이 재현되지 않음(고쳐짐), 1 = 이 유형이 아직 있음(PRESENT), 2 = ERROR. 컴파일이나 실행을 못 했거나 프로브가 예상 밖의 결과를 냈다는 뜻이며, PRESENT로 취급하지 않습니다.
-- `dup_detect.py`: 0 = 후보 없음, 1 = 후보 있음, 2 = 실행하지 못함.
+- `dup_detect.py`: 0 = 후보 없음, 1 = 후보 있음, 2 = ERROR(실행하지 못함, 검사한 파일 0개 포함).
 - `test_dup_detect.py`: 합성 파일로 `dup_detect.py`의 규칙을 검사합니다. 0 = 통과.
 
 ## 검사 내용

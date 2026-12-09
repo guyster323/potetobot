@@ -2,6 +2,8 @@
 """Find duplicates of the PB-1 / PB-3 type: one unparseable item fails the whole operation.
 
 Usage: dup_detect.py [REPO]
+  Without REPO, the repository that contains this script is checked (when the current
+  directory is not a potetobot repository).
 Exit: 0 = no candidates, 1 = at least one candidate, 2 = could not run.
 
 Heuristics (C and Python):
@@ -72,7 +74,9 @@ def iter_code_files(repo: Path):
     for path in repo.rglob("*"):
         if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
             continue
-        if any(part in SKIP_DIRS for part in path.parts):
+        # Only directories inside the repo count. Comparing the absolute path would skip
+        # every file when the repo itself is located under e.g. .../build/ (PB-13).
+        if any(part in SKIP_DIRS for part in path.relative_to(repo).parts[:-1]):
             continue
         yield path
 
@@ -293,11 +297,13 @@ def main() -> int:
         print("usage: dup_detect.py /path/to/potetobot", file=sys.stderr)
         return 2
     if not (repo / "host" / "channel.c").is_file():
-        print(f"error: {repo} does not look like potetobot", file=sys.stderr)
+        print(f"ERROR: {repo} does not look like potetobot (missing host/channel.c)", file=sys.stderr)
         return 2
 
     hits: list[dict] = []
+    scanned = 0
     for path in iter_code_files(repo):
+        scanned += 1
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -320,6 +326,10 @@ def main() -> int:
     unique.sort(key=lambda h: (h["file"], h["line"], h["kind"]))
     print(f"== type: one-bad-item-fails-all  (duplicate scan)")
     print(f"repo: {repo}")
+    print(f"scanned files: {scanned}")
+    if scanned == 0:
+        print("ERROR: no code files were scanned; the scan could not run", file=sys.stderr)
+        return 2
     if not unique:
         print("No candidates.")
         return 0

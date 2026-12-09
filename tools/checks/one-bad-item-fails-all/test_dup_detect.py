@@ -71,6 +71,34 @@ CASES = [
 ]
 
 
+def run_dup(args, cwd=None):
+    return subprocess.run([sys.executable, str(DUP), *args], capture_output=True, text=True, cwd=cwd)
+
+
+def extra_cases() -> int:
+    bad = 0
+    with tempfile.TemporaryDirectory() as d:
+        # A repository located under a directory named build/ must still be scanned (PB-13).
+        repo = Path(d) / 'build' / 'repo'
+        (repo / 'host').mkdir(parents=True)
+        (repo / 'host' / 'channel.c').write_text(C_FIELD, encoding='utf-8')
+        p = run_dup([str(repo)])
+        got = p.returncode == 1 and 'row  [' in p.stdout and 'rows  [' in p.stdout
+        bad += 0 if got else 1
+        print(f"  {'ok  ' if got else 'FAIL'} repo under build/ is still scanned: exit {p.returncode} (want 1)")
+
+        # An empty directory: ERROR and exit 2, not 'No candidates' and exit 0.
+        empty = Path(d) / 'empty'
+        empty.mkdir()
+        p = run_dup([str(empty)])
+        got = p.returncode == 2 and 'ERROR' in (p.stdout + p.stderr) and 'No candidates' not in p.stdout
+        bad += 0 if got else 1
+        print(f"  {'ok  ' if got else 'FAIL'} empty directory gives ERROR and exit 2: exit {p.returncode} (want 2)")
+
+    return bad
+
+
+
 def main() -> int:
     bad = 0
     for label, rel, code, func, want in CASES:
@@ -84,6 +112,7 @@ def main() -> int:
         ok = got == want
         bad += 0 if ok else 1
         print(f"  {'ok  ' if ok else 'FAIL'} {label}: reported={got} (want {want})")
+    bad += extra_cases()
     print("self-test ok" if bad == 0 else f"self-test failed: {bad}")
     return 0 if bad == 0 else 1
 

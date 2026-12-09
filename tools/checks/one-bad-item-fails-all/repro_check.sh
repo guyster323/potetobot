@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Recurrence type (PB-1 / PB-3 / PB-8): one unparseable or oversized item fails the whole operation.
 # Usage: repro_check.sh [REPO]
+#   Without REPO, the current directory is used if it is a potetobot repository; otherwise
+#   the repository that contains this script is checked (not the current directory).
 # Exit: 0 = type not present (fixed), 1 = type still present,
 #       2 = ERROR: could not run, or a probe gave an unexpected result (never reported as PRESENT).
 
@@ -9,21 +11,28 @@ set -o pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 REPO=${1:-}
+
+setup_error() {
+  echo "FAIL setup: $*"
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
+  exit 2
+}
 if [[ -z "$REPO" ]]; then
   if [[ -f host/peer_main.c && -f host/channel.c ]]; then
     REPO=$(pwd)
   elif [[ -f "$SCRIPT_DIR/../../../host/channel.c" ]]; then
     REPO=$(cd "$SCRIPT_DIR/../../.." && pwd)
   else
-    echo "usage: $0 /path/to/potetobot" >&2
-    exit 2
+    setup_error "no repository found; usage: $0 /path/to/potetobot"
   fi
 fi
-REPO=$(cd "$REPO" && pwd)
+REPO_ARG=$REPO
+if ! REPO=$(cd "$REPO" 2>/dev/null && pwd); then
+  setup_error "$REPO_ARG is not an existing directory"
+fi
 
 if [[ ! -f "$REPO/host/peer_main.c" || ! -f "$REPO/host/channel.c" ]]; then
-  echo "error: $REPO does not look like potetobot (missing host/peer_main.c or host/channel.c)" >&2
-  exit 2
+  setup_error "$REPO does not look like potetobot (missing host/peer_main.c or host/channel.c)"
 fi
 
 WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/pb-type-repro.XXXXXX")
@@ -41,8 +50,7 @@ echo
 echo "-- PB-1 host/peer_main.c (long SAY line)"
 PEER_SRC="$WORKDIR/peer_main.c"
 if ! python3 "$SCRIPT_DIR/patch_peer.py" "$REPO/host/peer_main.c" "$PEER_SRC"; then
-  echo "FAIL setup: could not stub grok_bot_is_driving" >&2
-  exit 2
+  setup_error "could not stub grok_bot_is_driving"
 fi
 
 PEER_BIN="$WORKDIR/peer"
@@ -53,6 +61,7 @@ if ! gcc "${CFLAGS[@]}" "${INC[@]}" -o "$PEER_BIN" \
     "$REPO/firmware/main/frame_table.c" >"$WORKDIR/peer_build.txt" 2>&1; then
   echo "FAIL setup: peer_main did not compile"
   cat "$WORKDIR/peer_build.txt" >&2
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
   exit 2
 fi
 
@@ -96,6 +105,7 @@ if ! gcc "${CFLAGS[@]}" "${INC[@]}" -o "$CHAN_BIN" \
     >"$WORKDIR/chan_build.txt" 2>&1; then
   echo "FAIL setup: channel probe did not compile"
   cat "$WORKDIR/chan_build.txt" >&2
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
   exit 2
 fi
 
@@ -128,6 +138,7 @@ if ! gcc "${CFLAGS[@]}" -D_WIN32 -ffunction-sections -fdata-sections -Wl,--gc-se
     "$SCRIPT_DIR/probe_fill_chat.c" >"$WORKDIR/fill_build.txt" 2>&1; then
   echo "FAIL setup: fill_chat probe did not compile"
   cat "$WORKDIR/fill_build.txt" >&2
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
   exit 2
 fi
 
