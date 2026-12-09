@@ -40,8 +40,8 @@ char *GetEnvironmentStringsA(void);
 BOOL FreeEnvironmentStringsA(char *);
 BOOL CreateDirectoryA(LPCSTR, void *);
 void Sleep(DWORD);
-#endif
 DWORD GetEnvironmentVariableA(LPCSTR, LPSTR, DWORD);
 DWORD GetTempPathA(DWORD, LPSTR);
 unsigned GetTempFileNameA(LPCSTR, LPCSTR, unsigned, LPSTR);
 BOOL DeleteFileA(LPCSTR);
+#endif

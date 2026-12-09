@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Recurrence type (PB-1 / PB-3 / PB-8): one unparseable or oversized item fails the whole operation.
 # Usage: repro_check.sh [REPO]
-# Exit: 0 = type not present (fixed), 1 = type still present, 2 = could not run.
+# Exit: 0 = type not present (fixed), 1 = type still present,
+#       2 = ERROR: could not run, or a probe gave an unexpected result (never reported as PRESENT).
 
 set -u
 set -o pipefail
@@ -82,8 +83,9 @@ if [[ "$rc165" == "0" && "$rc166" == "3" ]] && grep -q "rejected line" "$WORKDIR
 elif [[ "$rc165" == "0" && "$rc166" == "0" ]] && grep -q "speaking" "$WORKDIR/s166.out"; then
   echo "  RESULT: ABSENT (long SAY no longer kills the peer)"
 else
-  echo "  RESULT: PRESENT or unexpected (rc165=$rc165 rc166=$rc166) — treat as still present"
-  failed=1
+  echo "  RESULT: ERROR (unexpected PB-1 result: rc165=$rc165 rc166=$rc166; the check itself is not trustworthy)"
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
+  exit 2
 fi
 echo
 
@@ -111,8 +113,9 @@ elif [[ "$chan_rc" == "1" ]]; then
   echo "  RESULT: PRESENT (PB-3 still reproduces)"
   failed=1
 else
-  echo "  RESULT: could not interpret probe (exit $chan_rc)"
-  failed=1
+  echo "  RESULT: ERROR (PB-3 probe returned exit $chan_rc; the check itself is not trustworthy)"
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
+  exit 2
 fi
 echo
 
@@ -142,8 +145,9 @@ elif [[ "$fill_rc" == "1" ]]; then
   echo "  RESULT: PRESENT (PB-8 still reproduces)"
   failed=1
 else
-  echo "  RESULT: could not interpret probe (exit $fill_rc)"
-  failed=1
+  echo "  RESULT: ERROR (PB-8 probe returned exit $fill_rc; the check itself is not trustworthy)"
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
+  exit 2
 fi
 echo
 

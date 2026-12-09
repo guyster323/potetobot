@@ -13,11 +13,24 @@ Heuristics (C and Python):
      "return -1", even when the function does not walk '{'/'}' objects itself
      (it parses the fields of one row that a caller loops over). This is how
      host/channel.c fill_chat was missed by heuristic 2.
+  4. (propagation) A loop in a C function that calls another function of the same file
+     already reported by heuristic 2 or 3 (or by this rule) and returns -1 when that
+     call fails. This reports callers such as collect_open_chats, which turn one bad
+     row in fill_chat into a failure of the whole list. Repeated until nothing new is found.
+  5. (Python, AST) Inside one function: a loop that reads lines (readline(), or iterates
+     splitlines()/readlines()/stdin) and, in the same loop body, calls sys.exit() or raises a
+     new exception outside an except handler. A bare re-raise of an I/O error inside an
+     except handler is not a bad-line abort and is not reported.
+
+Output is a list of candidates for a human to review. It is not a pass/fail verdict:
+whether the bug type is fixed is decided by repro_check.sh.
+
 Known instances: PB-1 host/peer_main.c, PB-3 host/channel.c
   (object_answer / poteto_channel_match / count_chat_id), PB-8 host/channel.c fill_chat.
 """
 from __future__ import annotations
 
+import ast
 import re
 import sys
 from pathlib import Path
@@ -36,6 +49,11 @@ ITEM_LOOP_RE = re.compile(
     r"while\s*\([^)]+\)\s*\{|"
     r"for\s*\([^;]*;[^;]*;[^)]*\)\s*\{"
 )
+LOOP_KINDS = {
+    "loop-return-minus-one-on-item-parse-fail",
+    "loop-take-string-fail-return-minus-one",
+    "loop-propagates-item-failure-return-minus-one",
+}
 PARSE_FAIL_RETURN_RE = re.compile(
     r"(take_string|object_answer|json_string_at|poteto_apply_say|poteto_apply_line|"
     r"sscanf|fgets)\s*\([^;]*\)\s*(?:!=\s*0|<\s*0|==\s*NULL)"
@@ -100,8 +118,9 @@ def line_no(text: str, index: int) -> int:
 
 def scan_c_file(path: Path, text: str, repo: Path) -> list[dict]:
     hits = []
-    rel = str(path.relative_to(repo))
-    for name, start, body in functions_in_c(text):
+    rel = path.relative_to(repo).as_posix()
+    funcs = list(functions_in_c(text))
+    for name, start, body in funcs:
         fn_line = line_no(text, start)
         decls = {m.group(1): int(m.group(2)) for m in BUF_DECL_RE.finditer(body)}
         for fm in FGETS_RE.finditer(body):
@@ -160,27 +179,104 @@ def scan_c_file(path: Path, text: str, repo: Path) -> list[dict]:
                         "detail": "loop reads a field with take_string() and returns -1 when it fails",
                     }
                 )
+    # Heuristic 4: propagate. A looping caller that returns -1 when an already-flagged
+    # function of this file fails turns one bad item into a failure of the whole call.
+    flagged = {h["function"] for h in hits if h["kind"] in LOOP_KINDS}
+    changed = True
+    while changed:
+        changed = False
+        for name, start, body in funcs:
+            if name in flagged or not ITEM_LOOP_RE.search(body):
+                continue
+            callee = next(
+                (
+                    c
+                    for c in sorted(flagged)
+                    if re.search(
+                        r"\b" + re.escape(c) + r"\s*\([^;]*?\)\s*(?:!=\s*0|<\s*0)\s*\)\s*\{\s*return\s+-1\s*;",
+                        body,
+                        re.S,
+                    )
+                ),
+                None,
+            )
+            if callee is None:
+                continue
+            call = re.search(r"\b" + re.escape(callee) + r"\s*\(", body)
+            call_line = line_no(text, start) + body[: call.start()].count("\n")
+            hits.append(
+                {
+                    "file": rel,
+                    "line": line_no(text, start),
+                    "function": name,
+                    "kind": "loop-propagates-item-failure-return-minus-one",
+                    "detail": f"loop calls {callee}() (line {call_line}) and returns -1 when one item fails, so one bad item fails the whole call",
+                }
+            )
+            flagged.add(name)
+            changed = True
     return hits
+
+
+def _loop_nodes(loop):
+    """Nodes of one loop body, without entering nested functions, classes or lambdas."""
+    stack = list(loop.body) + list(loop.orelse)
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _in_except_handler(loop, target) -> bool:
+    for node in _loop_nodes(loop):
+        if isinstance(node, ast.ExceptHandler):
+            for inner in ast.walk(node):
+                if inner is target:
+                    return True
+    return False
 
 
 def scan_python_file(path: Path, text: str, repo: Path) -> list[dict]:
     hits = []
-    rel = str(path.relative_to(repo))
-    # readline()/read().splitlines() then sys.exit / raise / return None for the whole batch
-    if re.search(r"\.(readline|readlines|fgets)\s*\(", text) and re.search(
-        r"sys\.exit\s*\(|raise\s+\w+", text
-    ):
-        # Only flag if a parse of one line can exit the process.
-        if re.search(r"for .+ in .+:", text):
-            hits.append(
-                {
-                    "file": rel,
-                    "line": 1,
-                    "function": "(module)",
-                    "kind": "python-exit-on-bad-line",
-                    "detail": "reads lines and may sys.exit/raise instead of skipping a bad line — inspect by hand",
-                }
-            )
+    rel = path.relative_to(repo).as_posix()
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return hits
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for loop in ast.walk(fn):
+            if not isinstance(loop, (ast.For, ast.While)):
+                continue
+            reads_lines = False
+            if isinstance(loop, ast.For):
+                it = ast.unparse(loop.iter)
+                reads_lines = any(k in it for k in ("splitlines", "readlines", "stdin"))
+            aborts = []
+            for node in _loop_nodes(loop):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "readline"
+                ):
+                    reads_lines = True
+                if isinstance(node, ast.Call) and ast.unparse(node.func) in ("sys.exit", "exit"):
+                    aborts.append(node)
+                elif isinstance(node, ast.Raise) and node.exc is not None and not _in_except_handler(loop, node):
+                    aborts.append(node)
+            if reads_lines and aborts:
+                hits.append(
+                    {
+                        "file": rel,
+                        "line": aborts[0].lineno,
+                        "function": fn.name,
+                        "kind": "python-exit-on-bad-line",
+                        "detail": f"loop at line {loop.lineno} reads lines and exits or raises instead of skipping a bad line",
+                    }
+                )
     return hits
 
 

@@ -3,19 +3,32 @@
 PB-1(`host/peer_main.c`의 512바이트 `fgets`), PB-3(`host/channel.c`의 `poteto_channel_match` / `count_chat_id`), PB-8(`host/channel.c`의 `fill_chat` / `collect_open_chats`)이 같은 유형입니다.
 한 줄이나 한 행이 길이 제한, 잘못된 이스케이프, `null` 등으로 파싱에 실패하면, 같은 묶음에 있는 정상 항목까지 버려지거나 프로세스가 종료됩니다.
 
+## 실행 요구사항
+
+- bash와 gcc, python3가 필요합니다. gcc 옵션으로 GNU ld의 `--gc-sections`를 씁니다.
+- Linux에서 확인했습니다.
+- Windows에서는 Git Bash와 MinGW gcc가 필요합니다. MSVC(cl)는 지원하지 않습니다. 이 검사는 Windows에서 시험하지 않았습니다.
+
 ## 실행
 
 저장소 루트에서 실행합니다. 다른 위치의 저장소를 검사하려면 경로를 인자로 줍니다.
 
     bash tools/checks/one-bad-item-fails-all/repro_check.sh [REPO]
     python3 tools/checks/one-bad-item-fails-all/dup_detect.py [REPO]
+    python3 tools/checks/one-bad-item-fails-all/test_dup_detect.py
 
-필요한 것: bash, gcc, python3. PB-8 프로브는 Windows 전용(`_WIN32` 분기)인 정적 함수 `fill_chat` / `collect_open_chats`를 Linux에서 컴파일하기 위해 `-D_WIN32`와 `win_stub/windows.h`(이 검사에 필요한 최소한의 선언만 담은 스텁)를 씁니다.
+PB-8 프로브는 Windows 전용(`_WIN32` 분기)인 정적 함수 `fill_chat` / `collect_open_chats`를 Linux에서 컴파일하기 위해 `-D_WIN32`와 `win_stub/windows.h`(이 검사에 필요한 최소한의 선언만 담은 스텁)를 씁니다.
+
+## 두 스크립트의 역할
+
+- **완료 판정은 `repro_check.sh`가 합니다.** 버그를 고쳤는지는 이 스크립트의 종료 코드로만 판단합니다.
+- **`dup_detect.py`는 사람이 검토할 후보 목록입니다.** 정적 휴리스틱이라 오탐과 미탐이 있을 수 있고, 후보가 남아 있어도(예: 호출자 쪽에서 고친 경우 `fill_chat`) 완료 판정에는 쓰지 않습니다. 새 후보가 늘었는지 확인하는 용도입니다.
 
 ## 종료 코드
 
-- `repro_check.sh`: 0 = 이 유형이 재현되지 않음(고쳐짐), 1 = 이 유형이 아직 있음, 2 = 실행하지 못함.
+- `repro_check.sh`: 0 = 이 유형이 재현되지 않음(고쳐짐), 1 = 이 유형이 아직 있음(PRESENT), 2 = ERROR. 컴파일이나 실행을 못 했거나 프로브가 예상 밖의 결과를 냈다는 뜻이며, PRESENT로 취급하지 않습니다.
 - `dup_detect.py`: 0 = 후보 없음, 1 = 후보 있음, 2 = 실행하지 못함.
+- `test_dup_detect.py`: 합성 파일로 `dup_detect.py`의 규칙을 검사합니다. 0 = 통과.
 
 ## 검사 내용
 
@@ -27,10 +40,12 @@ PB-1(`host/peer_main.c`의 512바이트 `fgets`), PB-3(`host/channel.c`의 `pote
 
 1. 작은 `fgets()` 버퍼와, 거부된 줄에서 함수/프로세스를 끝내는 코드가 같은 함수에 있는 경우.
 2. 객체/행을 도는 루프에서 한 항목의 파싱 실패가 `return -1`로 이어지는 경우.
-3. (PB-8 확장) 루프 안에서 `take_string(...) != 0`이면 `return -1` 하는 경우. 함수가 객체 중괄호를 직접 돌지 않아도 잡습니다. 확장 전에는 `fill_chat`이 후보에서 빠져 있었습니다.
+3. 루프 안에서 `take_string(...) != 0`이면 `return -1` 하는 경우(`fill_chat`). 함수가 객체 중괄호를 직접 돌지 않아도 잡습니다.
+4. 전파: 이미 후보인 같은 파일의 함수를 루프 안에서 부르고, 그 호출이 실패하면 `return -1` 하는 경우(`collect_open_chats`). 더 이상 새 후보가 나오지 않을 때까지 반복합니다.
+5. Python(AST): 한 함수 안에서, 줄을 읽는 루프(`readline()`, `splitlines()`/`readlines()`/stdin 순회)의 본문에 `sys.exit()`나 새 예외 `raise`가 있는 경우. `except` 안의 단순 재발생(`raise`)은 줄 파싱 실패가 아니라서 제외합니다. 파일 전체가 아니라 함수와 루프 범위만 봅니다.
 
-정적 검사이므로 후보는 "사람이 확인할 목록"입니다. 오탐이 있을 수 있습니다.
+정적 검사이므로 후보는 "사람이 확인할 목록"입니다.
 
 ## 완료 조건
 
-버그를 고친 뒤 `repro_check.sh`가 종료 코드 0으로 끝나고, `dup_detect.py`의 후보에서 해당 함수가 사라지면 완료입니다.
+버그를 고친 뒤 `repro_check.sh`가 종료 코드 0으로 끝나면 완료입니다. `dup_detect.py`는 완료 판정에 쓰지 않고, 후보 목록을 사람이 검토합니다.
