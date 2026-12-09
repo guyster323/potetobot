@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""Find duplicates of the PB-1 / PB-3 type: one unparseable item fails the whole operation.
+
+Usage: dup_detect.py [REPO]
+Exit: 0 = no candidates, 1 = at least one candidate, 2 = could not run.
+
+Heuristics (C and Python):
+  1. A small fgets() buffer in the same function as an abort (return/exit) when a
+     parsed line is rejected, instead of skipping that line.
+  2. A loop that walks items or JSON objects and returns -1 (or raises/exits)
+     when a single item fails to parse, instead of continuing to the next item.
+  3. (PB-8 extension) A loop in which a take_string() call that fails (!= 0) leads to
+     "return -1", even when the function does not walk '{'/'}' objects itself
+     (it parses the fields of one row that a caller loops over). This is how
+     host/channel.c fill_chat was missed by heuristic 2.
+Known instances: PB-1 host/peer_main.c, PB-3 host/channel.c
+  (object_answer / poteto_channel_match / count_chat_id), PB-8 host/channel.c fill_chat.
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+SKIP_DIRS = {".git", "build", "dist", "out", "coverage", "target", "node_modules", "assets"}
+CODE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".hpp", ".py"}
+
+FGETS_RE = re.compile(r"\bfgets\s*\(\s*([A-Za-z_]\w*)\s*,")
+BUF_DECL_RE = re.compile(r"\bchar\s+([A-Za-z_]\w*)\s*\[\s*(\d+)\s*\]")
+ABORT_RE = re.compile(r"\b(return\s+\d+|exit\s*\(|abort\s*\()")
+REJECT_HINT_RE = re.compile(r"rejected line|poteto_apply_say\s*\(")
+CONTINUE_RE = re.compile(r"\bcontinue\s*;")
+
+# Loops over objects/rows/messages, then fail-closed on a parse error.
+ITEM_LOOP_RE = re.compile(
+    r"while\s*\([^)]+\)\s*\{|"
+    r"for\s*\([^;]*;[^;]*;[^)]*\)\s*\{"
+)
+PARSE_FAIL_RETURN_RE = re.compile(
+    r"(take_string|object_answer|json_string_at|poteto_apply_say|poteto_apply_line|"
+    r"sscanf|fgets)\s*\([^;]*\)\s*(?:!=\s*0|<\s*0|==\s*NULL)"
+)
+RETURN_MINUS_ONE_RE = re.compile(r"\breturn\s+-1\s*;")
+GOT_LT0_RE = re.compile(r"\bif\s*\(\s*(\w+)\s*<\s*0\s*\)\s*\{?\s*return\s+-1")
+# PB-8: take_string(...) != 0 ) { return -1;  (may span lines)
+TAKE_STRING_FAIL_RETURN_RE = re.compile(
+    r"take_string\s*\([^;]*?\)\s*!=\s*0\s*\)\s*\{\s*return\s+-1\s*;",
+    re.S,
+)
+BRACE_WALK_RE = re.compile(r"match_brace|\*\w+\s*!=\s*'\{'|\*p\s*==\s*'\{'")
+
+
+def iter_code_files(repo: Path):
+    for path in repo.rglob("*"):
+        if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
+            continue
+        if any(part in SKIP_DIRS for part in path.parts):
+            continue
+        yield path
+
+
+def functions_in_c(text: str):
+    """Very small C function splitter: name and body between balanced braces at column 0-ish."""
+    # Match "type name(...) {" including static / pointers, start at line beginnings.
+    start_re = re.compile(
+        r"(?m)^(?:[A-Za-z_][\w\s\*]*?)\b([A-Za-z_]\w*)\s*\([^;]*\)\s*\{"
+    )
+    for m in start_re.finditer(text):
+        name = m.group(1)
+        body_start = m.end() - 1  # the '{'
+        i = body_start
+        depth = 0
+        in_str = None
+        esc = False
+        while i < len(text):
+            ch = text[i]
+            if in_str:
+                if esc:
+                    esc = False
+                elif ch == "\\":
+                    esc = True
+                elif ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        yield name, m.start(), text[m.start() : i + 1]
+                        break
+            i += 1
+
+
+def line_no(text: str, index: int) -> int:
+    return text.count("\n", 0, index) + 1
+
+
+def scan_c_file(path: Path, text: str, repo: Path) -> list[dict]:
+    hits = []
+    rel = str(path.relative_to(repo))
+    for name, start, body in functions_in_c(text):
+        fn_line = line_no(text, start)
+        decls = {m.group(1): int(m.group(2)) for m in BUF_DECL_RE.finditer(body)}
+        for fm in FGETS_RE.finditer(body):
+            buf = fm.group(1)
+            size = decls.get(buf)
+            if size is None or size > 1024:
+                continue
+            # Aborting the function/process on a rejected line, without skipping.
+            if ABORT_RE.search(body) and not (
+                CONTINUE_RE.search(body) and "rejected" not in body
+            ):
+                # Present if parse-fail leads to return/exit rather than continue.
+                abort_after = False
+                window = body[fm.start() :]
+                if REJECT_HINT_RE.search(window) and re.search(
+                    r"return\s+[1-9]|exit\s*\(", window
+                ):
+                    abort_after = True
+                if abort_after or (size <= 512 and re.search(r"return\s+3\s*;", body)):
+                    hits.append(
+                        {
+                            "file": rel,
+                            "line": fn_line + body[: fm.start()].count("\n"),
+                            "function": name,
+                            "kind": "fgets-abort-on-bad-line",
+                            "detail": f"fgets({buf}) into a {size}-byte buffer; a rejected line aborts the function",
+                        }
+                    )
+        if BRACE_WALK_RE.search(body) and ITEM_LOOP_RE.search(body):
+            # Per-item parse failure returns -1 for the whole function.
+            if GOT_LT0_RE.search(body) or (
+                PARSE_FAIL_RETURN_RE.search(body) and RETURN_MINUS_ONE_RE.search(body)
+            ):
+                # Skip obvious "invalid top-level input" only helpers if they have no item loop.
+                hits.append(
+                    {
+                        "file": rel,
+                        "line": fn_line,
+                        "function": name,
+                        "kind": "loop-return-minus-one-on-item-parse-fail",
+                        "detail": "walks objects/rows and returns -1 when one item fails to parse",
+                    }
+                )
+        # PB-8 extension: loop + take_string failure -> return -1, without requiring a brace walk.
+        if ITEM_LOOP_RE.search(body) and TAKE_STRING_FAIL_RETURN_RE.search(body):
+            already = any(
+                h["function"] == name and h["line"] == fn_line and h["file"] == rel for h in hits
+            )
+            if not already:
+                hits.append(
+                    {
+                        "file": rel,
+                        "line": fn_line,
+                        "function": name,
+                        "kind": "loop-take-string-fail-return-minus-one",
+                        "detail": "loop reads a field with take_string() and returns -1 when it fails",
+                    }
+                )
+    return hits
+
+
+def scan_python_file(path: Path, text: str, repo: Path) -> list[dict]:
+    hits = []
+    rel = str(path.relative_to(repo))
+    # readline()/read().splitlines() then sys.exit / raise / return None for the whole batch
+    if re.search(r"\.(readline|readlines|fgets)\s*\(", text) and re.search(
+        r"sys\.exit\s*\(|raise\s+\w+", text
+    ):
+        # Only flag if a parse of one line can exit the process.
+        if re.search(r"for .+ in .+:", text):
+            hits.append(
+                {
+                    "file": rel,
+                    "line": 1,
+                    "function": "(module)",
+                    "kind": "python-exit-on-bad-line",
+                    "detail": "reads lines and may sys.exit/raise instead of skipping a bad line — inspect by hand",
+                }
+            )
+    return hits
+
+
+def main() -> int:
+    repo_arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    script_dir = Path(__file__).resolve().parent
+    if repo_arg:
+        repo = Path(repo_arg).resolve()
+    elif (Path.cwd() / "host" / "channel.c").is_file():
+        repo = Path.cwd()
+    elif (script_dir / "../../../host/channel.c").is_file():
+        repo = (script_dir / "../../..").resolve()
+    else:
+        print("usage: dup_detect.py /path/to/potetobot", file=sys.stderr)
+        return 2
+    if not (repo / "host" / "channel.c").is_file():
+        print(f"error: {repo} does not look like potetobot", file=sys.stderr)
+        return 2
+
+    hits: list[dict] = []
+    for path in iter_code_files(repo):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if path.suffix.lower() in {".c", ".h", ".cc", ".cpp", ".hpp"}:
+            hits.extend(scan_c_file(path, text, repo))
+        elif path.suffix.lower() == ".py":
+            hits.extend(scan_python_file(path, text, repo))
+
+    # Dedup by file+line+kind
+    seen = set()
+    unique = []
+    for h in hits:
+        key = (h["file"], h["line"], h["kind"], h["function"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(h)
+
+    unique.sort(key=lambda h: (h["file"], h["line"], h["kind"]))
+    print(f"== type: one-bad-item-fails-all  (duplicate scan)")
+    print(f"repo: {repo}")
+    if not unique:
+        print("No candidates.")
+        return 0
+    print(f"{len(unique)} candidate(s):")
+    for h in unique:
+        print(f"  {h['file']}:{h['line']}  {h['function']}  [{h['kind']}]")
+        print(f"    {h['detail']}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
