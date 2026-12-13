@@ -6,8 +6,9 @@ A round 480 × 480 display animates a character and shows the reply in a speech 
 
 **English** · [한국어](README.ko.md) · [简体中文](README.zh-CN.md) · [हिन्दी](README.hi.md) · [Español](README.es.md) · [العربية](README.ar.md) · [Français](README.fr.md) · [বাংলা](README.bn.md)
 
-[Product screen](#the-home-page-has-three-controls) · [Connection flow](#the-pc-connects-the-board-and-the-bot) · [Quick start](#quick-start) · [Verification](#what-the-checks-cover) · [Asset credits](#where-the-assets-come-from)
+[Product screen](#screen) · [Connection flow](#connection) · [Quick start](#start) · [Verification](#checks) · [Limits](#limits) · [Asset credits](#credits)
 
+<a id="screen"></a>
 ## The home page has three controls
 
 | Area | What you can do |
@@ -24,6 +25,7 @@ A round 480 × 480 display animates a character and shows the reply in a speech 
 
 These are character frames from the project. The first-screen browser checks used mock connection and bot data.
 
+<a id="connection"></a>
 ## The PC connects the board and the bot
 
 ```mermaid
@@ -38,6 +40,7 @@ Hold KEY3 to capture speech and release it to transcribe. Whisper runs on the PC
 
 The host listens on loopback. Orca bot discovery uses `orca bot list --json`. A closed or ambiguous Orca conversation blocks delivery until the route is resolved. Grok Bot uses the Windows desktop app's accessibility controls when a conversation is ready. A Grok share link opens the app and can fill its draft field. Sending from that link requires a separate action in the app.
 
+<a id="start"></a>
 ## Quick start
 
 These steps use the Windows host and an already provisioned Potetobot board.
@@ -82,6 +85,7 @@ python tools/gen_frames.py --peer-table
 cl /nologo /O2 /I firmware\main /Fe:host\build\potetobot-peer.exe host\peer_main.c firmware\main\schedule.c host\build\peer_frame_table.c firmware\main\say.c
 ```
 
+<a id="checks"></a>
 ## What the checks cover
 
 | Scope | Evidence and limits |
@@ -96,6 +100,19 @@ cl /nologo /O2 /I firmware\main /Fe:host\build\potetobot-peer.exe host\peer_main
 
 The interface language and speech-recognition language use separate fields in `%APPDATA%\potetobot\gui.json`.
 
+From the repository root, these commands exited 0. `tests/test_frame_budget.py` printed `budget ok 8068962 blob 6096752`. `tests/test_history_gate.py` printed `history gate ok`. `tests/test_web_browser.py` printed `web browser ok`. `host/gui_server.py --self-test` printed `gui self-test ok`. `host/mvp_host.py --self-test` printed `60s cut ok`, `nosend ok`, and `self-test ok`. `tests/test_character_pack.py` printed `character pack ok` and these frame-blob sizes: Poteto 6,096,752 bytes, Sunny 5,391,832, A1 2,538,974, and Grok 1,431,634. Those blobs are not the approved application images in the table below. `tests/test_upload_write.py` printed `upload write ok`. `tests/test_host_defects.py` printed `host defects ok`.
+
+```powershell
+python -B tests/test_frame_budget.py
+python -B tests/test_history_gate.py
+python -B tests/test_web_browser.py
+python -B host/gui_server.py --self-test
+python -B host/mvp_host.py --self-test
+python -B tests/test_character_pack.py
+python -B tests/test_upload_write.py
+python -B tests/test_host_defects.py
+```
+
 ## Character installation uses approved application images
 
 Place previously approved images in the local paths below. The host checks the image's exact size, SHA-256, character, and voice expressions against [the approval table](host/gui_packs.py). Newly built images need review and an updated approval entry before installation. The application is written at `0x10000` on a provisioned board with the matching partition layout and font.
@@ -109,6 +126,16 @@ Place previously approved images in the local paths below. The host checks the i
 
 For existing setups, the host also checks the former local build directories documented in the approval table. A fresh checkout shows character previews. To enable installation, provide the images separately and use the esptool installed by ESP-IDF 5.5. Launch the host from that ESP-IDF environment, or point `POTETOBOT_ESPTOOL_PYTHON` to its Python executable. The installer also discovers a local ESP-IDF 5.5 Python environment under the configured tool directory.
 
+<a id="limits"></a>
+## Recognition stops at 60 seconds, and voice sending stays off
+
+One utterance is 16 kHz mono signed 16-bit audio. `host/aud_frame.py` stops at 1,920,000 bytes, which is 60.0 seconds. A longer total is rejected and is not returned. Korean (`ko`) is the default recognition language. Chinese (`zh`), Japanese (`ja`), and English (`en`) use that same cap. `python -B host/mvp_host.py --self-test` printed `60s cut ok` after assembling a 200,000-byte cut, which is past the old 6.0-second cap of 192,000 bytes. This run did not transcribe a 60-second recording.
+
+A stopped session starts with `autoSend` false. On the Korean page the gate reads 음성 무발송. The English page reads "Automatic voice sending off". `python -B tests/test_web_browser.py` exited 0 in Chromium against a mock API. The first paint recorded no POST. The connect body it checked had `autoSend` false, and the gate read 음성 무발송. Turning approval on and off changed that gate and did not call a live bot. A non-boolean `autoSend` value is rejected by the host self-test.
+
+This run did not open a board port, use a microphone, flash firmware, or send a request to a live agent. The host self-test listed the PC's serial ports and then used a simulated port. Physical testing of this page remains pending. The bubble font still draws a fallback for Japanese kana.
+
+<a id="credits"></a>
 ## Where the assets come from
 
 - Poteto, Sunny, and the other character frames live in [assets/frames](assets/frames). The frame pack generator is [tools/gen_frames.py](tools/gen_frames.py). [The character artwork generator](tools/draw_board_packs.py) draws the separate 480 × 480 A1 and Grok board frames and makes Sunny motion frames from its originals.
