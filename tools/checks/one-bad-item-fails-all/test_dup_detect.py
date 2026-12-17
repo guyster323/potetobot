@@ -117,6 +117,22 @@ CASES = [
         True,
     ),
     (
+        "C: a } after a spliced // comment stays inside the comment",
+        "host/x.c",
+        C_FIELD.split("static int rows")[0]
+        + "static int rows(const char *json) {\n"
+        + "    const char *p = json;\n"
+        + "    while (*p) {\n"
+        + "        p++; // note \\\n"
+        + "}\n"
+        + "        if (row(&p) != 0) { return -1; }\n"
+        + "    }\n"
+        + "    return 0;\n"
+        + "}\n",
+        "rows",
+        True,
+    ),
+    (
         "C: failing call outside the loop is not propagation",
         "host/x.c",
         C_FIELD.split("static int rows")[0]
@@ -298,6 +314,44 @@ def extra_cases() -> int:
                     print(blob)
         finally:
             locked_c.chmod(0o644)
+
+        # A FIFO named like source must be skipped. Opening it would block.
+        fifo_repo = Path(d) / 'fifo'
+        fifo_host = fifo_repo / 'host'
+        fifo_host.mkdir(parents=True)
+        (fifo_host / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        (fifo_host / 'peer_main.c').write_text('int peer;\n', encoding='utf-8')
+        os.mkfifo(fifo_host / 'pipe.c')
+        try:
+            p = subprocess.run(
+                [sys.executable, str(DUP), str(fifo_repo)],
+                capture_output=True, text=True, timeout=5,
+            )
+        except subprocess.TimeoutExpired:
+            bad += 1
+            print('  FAIL fifo with a code suffix hangs the scan')
+        else:
+            blob = p.stdout + p.stderr
+            got = p.returncode == 0 and 'No candidates' in p.stdout and 'ERROR' not in blob and 'Traceback' not in blob
+            bad += 0 if got else 1
+            print(f"  {'ok  ' if got else 'FAIL'} fifo with a code suffix is skipped: exit {p.returncode} (want 0)")
+            if not got:
+                print(blob)
+
+        # A dangling symlink with a code suffix is not a file to read.
+        dangling_repo = Path(d) / 'dangling'
+        dangling_host = dangling_repo / 'host'
+        dangling_host.mkdir(parents=True)
+        (dangling_host / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        (dangling_host / 'peer_main.c').write_text('int peer;\n', encoding='utf-8')
+        (dangling_host / 'dangling.c').symlink_to(dangling_host / 'missing.c')
+        p = run_dup([str(dangling_repo)])
+        blob = p.stdout + p.stderr
+        got = p.returncode == 0 and 'No candidates' in p.stdout and 'ERROR' not in blob and 'Traceback' not in blob
+        bad += 0 if got else 1
+        print(f"  {'ok  ' if got else 'FAIL'} dangling code symlink is skipped: exit {p.returncode} (want 0)")
+        if not got:
+            print(blob)
 
     return bad
 

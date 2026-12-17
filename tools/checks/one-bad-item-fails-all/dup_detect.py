@@ -43,6 +43,7 @@ Known instances: PB-1 host/peer_main.c, PB-3 host/channel.c
 from __future__ import annotations
 
 import ast
+import os
 import re
 import sys
 from pathlib import Path
@@ -93,22 +94,33 @@ def iter_code_files(repo: Path, errors: list[str]):
     Directories named in SKIP_DIRS are not entered. An unreadable directory that
     would have been scanned is recorded instead of being skipped, so the scan
     does not report "No candidates" for a tree it could not read.
+    Only regular files are opened. A FIFO or a dangling symlink with a code
+    suffix is skipped, so read_text() cannot block or fail on it.
     """
 
     def on_error(exc: OSError) -> None:
         errors.append(_read_error(exc))
 
-    for dirpath, dirnames, filenames in repo.walk(on_error=on_error):
+    # os.walk, not Path.walk: Path.walk exists only on Python 3.12 and newer.
+    for dirpath, dirnames, filenames in os.walk(repo, onerror=on_error):
+        directory = Path(dirpath)
         # Only directories inside the repo count. Comparing the absolute path would skip
         # every file when the repo itself is located under e.g. .../build/ (PB-13).
-        rel_parts = dirpath.relative_to(repo).parts
+        rel_parts = directory.relative_to(repo).parts
         if any(part in SKIP_DIRS for part in rel_parts):
             dirnames.clear()
             continue
         dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
         for name in filenames:
-            path = dirpath / name
+            path = directory / name
             if path.suffix.lower() not in CODE_SUFFIXES:
+                continue
+            try:
+                regular = path.is_file()
+            except OSError as exc:
+                errors.append(_read_error(exc))
+                continue
+            if not regular:
                 continue
             yield path
 
@@ -118,6 +130,7 @@ def _closing_brace(text: str, open_index: int) -> int | None:
 
     Braces inside string or character literals, // line comments, and /* */
     block comments do not count. A /* or // inside a literal is not a comment.
+    A // comment continues across a backslash-newline, matching C's line splice.
     """
     i = open_index
     depth = 0
@@ -138,7 +151,14 @@ def _closing_brace(text: str, open_index: int) -> int | None:
             continue
         if ch == "/" and nxt == "/":
             i += 2
-            while i < n and text[i] != "\n":
+            while i < n:
+                # Phase 2 splices a backslash-newline before comments are removed,
+                # so the } on the next physical line is still inside this comment.
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    break
                 i += 1
             continue
         if ch == "/" and nxt == "*":
