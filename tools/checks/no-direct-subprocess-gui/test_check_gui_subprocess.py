@@ -43,6 +43,17 @@ CASES = [
      "import subprocess\ndef safe_run(a):\n    return subprocess.run(a)\n", ["--wrapper=safe_run"], 0),
     ("--wrapper without a value exits 2", "import subprocess\n", ["--wrapper"], 2),
     ("--wrapper with an invalid name exits 2", "import subprocess\n", ["--wrapper=not a name"], 2),
+    ("from subprocess import * is flagged",
+     "from subprocess import *\ndef f():\n    return run(['x'])\n", [], 1),
+    ("from subprocess import * inside module-level run_process is allowed",
+     "from subprocess import *\ndef run_process(a):\n    return run(a)\n", [], 0),
+    ("self.subprocess.run is flagged",
+     "class A:\n    def f(self):\n        return self.subprocess.run(['x'])\n", [], 1),
+    ("self.subprocess.run inside a method named run_process is still flagged",
+     "class A:\n    def run_process(self, a):\n        return self.subprocess.run(a)\n", [], 1),
+    ("self.subprocess.run inside module-level run_process is allowed",
+     "def run_process(a):\n    return a.subprocess.run(['x'])\n", [], 0),
+    ("--wrapper with a Python keyword exits 2", "import subprocess\n", ["--wrapper=class"], 2),
 ]
 
 

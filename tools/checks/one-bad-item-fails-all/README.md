@@ -13,9 +13,11 @@ PB-1(`host/peer_main.c`의 512바이트 `fgets`), PB-3(`host/channel.c`의 `pote
 
 저장소 루트에서 실행합니다. 다른 위치의 저장소를 검사하려면 경로를 인자로 줍니다.
 
-**인자를 주지 않으면 검사하는 저장소:** 현재 디렉터리가 potetobot 저장소이면 현재 디렉터리를 검사합니다. 그렇지 않으면 **스크립트가 들어 있는 저장소**를 검사합니다(현재 디렉터리가 아님). 예를 들어 다른 저장소의 하위 폴더에서 이 스크립트를 절대 경로로 부르면, 그 폴더가 아니라 스크립트가 있는 저장소를 검사합니다. 검사한 저장소는 출력의 `repo:` 줄에 나옵니다.
+**저장소 루트 기준은 `dup_detect.py`와 `repro_check.sh`가 같습니다.** `host/channel.c`와 `host/peer_main.c`가 둘 다 있는 디렉터리만 potetobot 루트입니다. 하나만 있으면 루트로 보지 않습니다. 고른 경로는 심볼릭 링크를 따라간 실제 경로이고, 출력의 `repo:` 줄에 나옵니다.
 
-종료 코드 2(ERROR)는 준비 단계 실패(컴파일 실패, 도구 없음, 잘못된 경로)에서도 `SUMMARY: ERROR, could not decide (exit 2)` 줄을 출력합니다. `dup_detect.py`는 검사한 파일이 0개이면 `No candidates`가 아니라 `ERROR`를 출력하고 종료 코드 2로 끝납니다. 저장소가 `build/` 같은 이름의 폴더 아래에 있어도 저장소 안의 파일은 검사합니다.
+**인자를 주지 않으면 검사하는 저장소:** 현재 디렉터리가 위 기준의 potetobot 루트이면 현재 디렉터리를 검사합니다. 그렇지 않으면 **스크립트가 들어 있는 저장소**를 검사합니다(현재 디렉터리가 아님). 예를 들어 다른 저장소의 하위 폴더에서 이 스크립트를 절대 경로로 부르면, 그 폴더가 아니라 스크립트가 있는 저장소를 검사합니다.
+
+종료 코드 2(ERROR)는 준비 단계 실패(컴파일 실패, 도구 없음, 잘못된 경로)에서도 `SUMMARY: ERROR, could not decide (exit 2)` 줄을 출력합니다. `python3`가 없으면 `could not stub grok_bot_is_driving` 대신 `python3: command not found`를 출력합니다. `dup_detect.py`는 검사한 파일이 0개이거나 `host/`를 읽지 못하면 traceback 없이 `ERROR`를 출력하고 종료 코드 2로 끝납니다. 저장소가 `build/` 같은 이름의 폴더 아래에 있어도 저장소 안의 파일은 검사합니다.
 
     bash tools/checks/one-bad-item-fails-all/repro_check.sh [REPO]
     python3 tools/checks/one-bad-item-fails-all/dup_detect.py [REPO]
@@ -31,7 +33,7 @@ PB-8 프로브는 Windows 전용(`_WIN32` 분기)인 정적 함수 `fill_chat` /
 ## 종료 코드
 
 - `repro_check.sh`: 0 = 이 유형이 재현되지 않음(고쳐짐), 1 = 이 유형이 아직 있음(PRESENT), 2 = ERROR. 컴파일이나 실행을 못 했거나 프로브가 예상 밖의 결과를 냈다는 뜻이며, PRESENT로 취급하지 않습니다.
-- `dup_detect.py`: 0 = 후보 없음, 1 = 후보 있음, 2 = ERROR(실행하지 못함, 검사한 파일 0개 포함).
+- `dup_detect.py`: 0 = 후보 없음, 1 = 후보 있음, 2 = ERROR(실행하지 못함, 검사한 파일 0개, 저장소 표지를 읽지 못하는 경우 포함).
 - `test_dup_detect.py`: 합성 파일로 `dup_detect.py`의 규칙을 검사합니다. 0 = 통과.
 
 ## 검사 내용
@@ -45,8 +47,8 @@ PB-8 프로브는 Windows 전용(`_WIN32` 분기)인 정적 함수 `fill_chat` /
 1. 작은 `fgets()` 버퍼와, 거부된 줄에서 함수/프로세스를 끝내는 코드가 같은 함수에 있는 경우.
 2. 객체/행을 도는 루프에서 한 항목의 파싱 실패가 `return -1`로 이어지는 경우.
 3. 루프 안에서 `take_string(...) != 0`이면 `return -1` 하는 경우(`fill_chat`). 함수가 객체 중괄호를 직접 돌지 않아도 잡습니다.
-4. 전파: 이미 후보인 같은 파일의 함수를 루프 안에서 부르고, 그 호출이 실패하면 `return -1` 하는 경우(`collect_open_chats`). 더 이상 새 후보가 나오지 않을 때까지 반복합니다.
-5. Python(AST): 한 함수 안에서, 줄을 읽는 루프(`readline()`, `splitlines()`/`readlines()`/stdin 순회)의 본문에 `sys.exit()`나 새 예외 `raise`가 있는 경우. `except` 안의 단순 재발생(`raise`)은 줄 파싱 실패가 아니라서 제외합니다. 파일 전체가 아니라 함수와 루프 범위만 봅니다.
+4. 전파: 이미 후보인 같은 파일의 함수를 루프 **본문 안에서** 부르고, 그 호출이 실패하면 `return -1` 하는 경우(`collect_open_chats`). 함수 어딘가에 루프가 있어도, 실패 처리가 그 루프 밖에 있으면 후보로 보지 않습니다. 더 이상 새 후보가 나오지 않을 때까지 반복합니다.
+5. Python(AST): 한 함수 안에서, 줄을 읽는 루프의 본문에 `sys.exit()`나 새 예외 `raise`가 있는 경우. 줄을 읽는 루프는 `readline()` 호출, `splitlines()`/`readlines()`/stdin 순회, 그리고 `for line in fh`(반복 변수가 `line`이고 이터레이터가 이름)입니다. 중첩 함수 안의 루프는 그 함수의 루프이지 바깥 함수의 루프가 아닙니다. `except` 안의 단순 재발생(`raise`)은 줄 파싱 실패가 아니라서 제외합니다.
 
 정적 검사이므로 후보는 "사람이 확인할 목록"입니다.
 

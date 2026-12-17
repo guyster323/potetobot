@@ -3,6 +3,7 @@
 
 Usage: python3 tools/checks/one-bad-item-fails-all/test_dup_detect.py
 """
+import os
 import subprocess
 import sys
 import tempfile
@@ -68,6 +69,47 @@ CASES = [
         "f",
         False,
     ),
+    (
+        "C: failing call outside the loop is not propagation",
+        "host/x.c",
+        C_FIELD.split("static int rows")[0]
+        + "static int rows(const char *json) {\n"
+        + "    const char *p = json;\n"
+        + "    while (*p) { p++; }\n"
+        + "    if (row(&p) != 0) { return -1; }\n"
+        + "    return 0;\n"
+        + "}\n",
+        "rows",
+        False,
+    ),
+    (
+        "Python: for line in fh that sys.exit()s is reported",
+        "host/a.py",
+        "import sys\ndef f(fh):\n    for line in fh:\n        if not line.startswith('x'):\n            sys.exit(3)\n",
+        "f",
+        True,
+    ),
+    (
+        "Python: for item in items that raises is not reported",
+        "host/a.py",
+        "def f(items):\n    for item in items:\n        raise ValueError(item)\n",
+        "f",
+        False,
+    ),
+    (
+        "Python: for line in fh inside a nested function is reported on the inner function",
+        "host/a.py",
+        "import sys\ndef outer(fh):\n    def inner():\n        for line in fh:\n            sys.exit(3)\n    return inner\n",
+        "inner",
+        True,
+    ),
+    (
+        "Python: nested for line in fh is not reported on the outer function",
+        "host/a.py",
+        "import sys\ndef outer(fh):\n    def inner():\n        for line in fh:\n            sys.exit(3)\n    return inner\n",
+        "outer",
+        False,
+    ),
 ]
 
 
@@ -81,6 +123,7 @@ def extra_cases() -> int:
         # A repository located under a directory named build/ must still be scanned (PB-13).
         repo = Path(d) / 'build' / 'repo'
         (repo / 'host').mkdir(parents=True)
+        (repo / 'host' / 'peer_main.c').write_text('int unused_peer;\n', encoding='utf-8')
         (repo / 'host' / 'channel.c').write_text(C_FIELD, encoding='utf-8')
         p = run_dup([str(repo)])
         got = p.returncode == 1 and 'row  [' in p.stdout and 'rows  [' in p.stdout
@@ -95,6 +138,65 @@ def extra_cases() -> int:
         bad += 0 if got else 1
         print(f"  {'ok  ' if got else 'FAIL'} empty directory gives ERROR and exit 2: exit {p.returncode} (want 2)")
 
+        # host/channel.c alone is not a repository root (same rule as repro_check.sh).
+        only = Path(d) / 'only-channel'
+        (only / 'host').mkdir(parents=True)
+        (only / 'host' / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        p = run_dup([str(only)])
+        blob = p.stdout + p.stderr
+        got = p.returncode == 2 and 'ERROR' in blob and 'No candidates' not in p.stdout
+        bad += 0 if got else 1
+        print(f"  {'ok  ' if got else 'FAIL'} only channel.c is not a repository root: exit {p.returncode} (want 2)")
+
+        # host/ is a symlink to the sources, so the marker check passes but rglob
+        # does not follow the directory symlink and zero files are scanned.
+        outside = Path(d) / 'outside'
+        linked = Path(d) / 'linked'
+        outside.mkdir()
+        linked.mkdir()
+        (outside / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        (outside / 'peer_main.c').write_text('int peer;\n', encoding='utf-8')
+        (linked / 'host').symlink_to(outside, target_is_directory=True)
+        p = run_dup([str(linked)])
+        blob = p.stdout + p.stderr
+        got = (
+            p.returncode == 2
+            and 'ERROR' in blob
+            and 'scanned files: 0' in p.stdout
+            and 'No candidates' not in p.stdout
+            and 'Traceback' not in blob
+        )
+        bad += 0 if got else 1
+        print(f"  {'ok  ' if got else 'FAIL'} symlink host scans zero files and ERRORs: exit {p.returncode} (want 2)")
+        if not got:
+            print(blob)
+
+        # chmod 000 on host/: ERROR and exit 2, not a traceback and exit 1.
+        locked = Path(d) / 'locked'
+        host = locked / 'host'
+        host.mkdir(parents=True)
+        (host / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        (host / 'peer_main.c').write_text('int peer;\n', encoding='utf-8')
+        host.chmod(0)
+        try:
+            still_readable = True
+            try:
+                os.listdir(host)
+            except OSError:
+                still_readable = False
+            if still_readable:
+                print('  ok   unreadable host skipped (chmod 000 is still readable)')
+            else:
+                p = run_dup([str(locked)])
+                blob = p.stdout + p.stderr
+                got = p.returncode == 2 and 'ERROR' in blob and 'Traceback' not in blob
+                bad += 0 if got else 1
+                print(f"  {'ok  ' if got else 'FAIL'} unreadable host gives ERROR and exit 2: exit {p.returncode} (want 2)")
+                if not got:
+                    print(blob)
+        finally:
+            host.chmod(0o755)
+
     return bad
 
 
@@ -106,6 +208,7 @@ def main() -> int:
             root = Path(d)
             (root / "host").mkdir()
             (root / "host" / "channel.c").write_text("int unused;\n", encoding="utf-8")
+            (root / "host" / "peer_main.c").write_text("int unused_peer;\n", encoding="utf-8")
             (root / rel).write_text(code, encoding="utf-8")
             out = subprocess.run([sys.executable, str(DUP), d], capture_output=True, text=True).stdout
         got = any(f"  {rel}:" in line and f"  {func}  [" in line for line in out.splitlines())
