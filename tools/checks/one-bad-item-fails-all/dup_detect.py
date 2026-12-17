@@ -7,8 +7,9 @@ Usage: dup_detect.py [REPO]
   root; otherwise the repository that contains this script is checked.
   Paths are physical (symlinks are resolved).
 Exit: 0 = no candidates, 1 = at least one candidate,
-      2 = ERROR (could not run, including when zero code files were scanned or a
-      repository marker could not be read).
+      2 = ERROR (could not run, including when zero code files were scanned, a
+      repository marker could not be read, or a file or subdirectory in the scan
+      could not be read).
 
 Heuristics (C and Python):
   1. A small fgets() buffer in the same function as an abort (return/exit) when a
@@ -79,29 +80,53 @@ TAKE_STRING_FAIL_RETURN_RE = re.compile(
 BRACE_WALK_RE = re.compile(r"match_brace|\*\w+\s*!=\s*'\{'|\*p\s*==\s*'\{'")
 
 
-def iter_code_files(repo: Path):
-    for path in repo.rglob("*"):
-        try:
-            if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
+def _read_error(exc: OSError) -> str:
+    target = exc.filename if isinstance(exc.filename, str) and exc.filename else ""
+    if target:
+        return f"cannot read {target}: {exc}"
+    return f"cannot read: {exc}"
+
+
+def iter_code_files(repo: Path, errors: list[str]):
+    """Yield code files under repo. Append a message for each unreadable directory.
+
+    Directories named in SKIP_DIRS are not entered. An unreadable directory that
+    would have been scanned is recorded instead of being skipped, so the scan
+    does not report "No candidates" for a tree it could not read.
+    """
+
+    def on_error(exc: OSError) -> None:
+        errors.append(_read_error(exc))
+
+    for dirpath, dirnames, filenames in repo.walk(on_error=on_error):
+        # Only directories inside the repo count. Comparing the absolute path would skip
+        # every file when the repo itself is located under e.g. .../build/ (PB-13).
+        rel_parts = dirpath.relative_to(repo).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            dirnames.clear()
+            continue
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
+        for name in filenames:
+            path = dirpath / name
+            if path.suffix.lower() not in CODE_SUFFIXES:
                 continue
-            # Only directories inside the repo count. Comparing the absolute path would skip
-            # every file when the repo itself is located under e.g. .../build/ (PB-13).
-            parts = path.relative_to(repo).parts[:-1]
-        except OSError:
-            continue
-        if any(part in SKIP_DIRS for part in parts):
-            continue
-        yield path
+            yield path
 
 
 def _closing_brace(text: str, open_index: int) -> int | None:
-    """Index of the '}' that matches text[open_index] == '{'."""
+    """Index of the '}' that matches text[open_index] == '{'.
+
+    Braces inside string or character literals, // line comments, and /* */
+    block comments do not count. A /* or // inside a literal is not a comment.
+    """
     i = open_index
     depth = 0
     in_str = None
     esc = False
-    while i < len(text):
+    n = len(text)
+    while i < n:
         ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
         if in_str:
             if esc:
                 esc = False
@@ -109,15 +134,28 @@ def _closing_brace(text: str, open_index: int) -> int | None:
                 esc = True
             elif ch == in_str:
                 in_str = None
-        else:
-            if ch in ('"', "'"):
-                in_str = ch
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    return i
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = n if i + 1 >= n else i + 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            esc = False
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
         i += 1
     return None
 
@@ -409,11 +447,13 @@ def main() -> int:
 
     hits: list[dict] = []
     scanned = 0
-    for path in iter_code_files(repo):
+    read_errors: list[str] = []
+    for path in iter_code_files(repo, read_errors):
         scanned += 1
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            read_errors.append(_read_error(exc))
             continue
         if path.suffix.lower() in {".c", ".h", ".cc", ".cpp", ".hpp"}:
             hits.extend(scan_c_file(path, text, repo))
@@ -434,6 +474,10 @@ def main() -> int:
     print(f"== type: one-bad-item-fails-all  (duplicate scan)")
     print(f"repo: {repo}")
     print(f"scanned files: {scanned}")
+    if read_errors:
+        for message in read_errors:
+            print(f"ERROR: {message}", file=sys.stderr)
+        return 2
     if scanned == 0:
         print("ERROR: no code files were scanned; the scan could not run", file=sys.stderr)
         return 2

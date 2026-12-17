@@ -70,6 +70,53 @@ CASES = [
         False,
     ),
     (
+        "C: a } inside a block comment does not end the loop",
+        "host/x.c",
+        C_FIELD.split("static int rows")[0]
+        + "static int rows(const char *json) {\n"
+        + "    const char *p = json;\n"
+        + "    while (*p) {\n"
+        + "        p++; /* } */\n"
+        + "        if (row(&p) != 0) { return -1; }\n"
+        + "    }\n"
+        + "    return 0;\n"
+        + "}\n",
+        "rows",
+        True,
+    ),
+    (
+        "C: a } inside a line comment does not end the loop",
+        "host/x.c",
+        C_FIELD.split("static int rows")[0]
+        + "static int rows(const char *json) {\n"
+        + "    const char *p = json;\n"
+        + "    while (*p) {\n"
+        + "        p++; // }\n"
+        + "        if (row(&p) != 0) { return -1; }\n"
+        + "    }\n"
+        + "    return 0;\n"
+        + "}\n",
+        "rows",
+        True,
+    ),
+    (
+        "C: /* and // inside a string do not hide the loop",
+        "host/x.c",
+        C_FIELD.split("static int rows")[0]
+        + "static int rows(const char *json) {\n"
+        + "    const char *p = json;\n"
+        + "    while (*p) {\n"
+        + "        const char *s = \"/* } // }\";\n"
+        + "        p++; /* \" } */\n"
+        + "        if (row(&p) != 0) { return -1; }\n"
+        + "        (void)s;\n"
+        + "    }\n"
+        + "    return 0;\n"
+        + "}\n",
+        "rows",
+        True,
+    ),
+    (
         "C: failing call outside the loop is not propagation",
         "host/x.c",
         C_FIELD.split("static int rows")[0]
@@ -196,6 +243,61 @@ def extra_cases() -> int:
                     print(blob)
         finally:
             host.chmod(0o755)
+
+        # A subdirectory under host/ that cannot be listed is an incomplete scan.
+        nested = Path(d) / 'nested-locked'
+        secret = nested / 'host' / 'secret'
+        secret.mkdir(parents=True)
+        (nested / 'host' / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        (nested / 'host' / 'peer_main.c').write_text('int peer;\n', encoding='utf-8')
+        (secret / 'hidden.c').write_text('int hidden;\n', encoding='utf-8')
+        secret.chmod(0)
+        try:
+            still_readable = True
+            try:
+                os.listdir(secret)
+            except OSError:
+                still_readable = False
+            if still_readable:
+                print('  ok   unreadable subdirectory skipped (chmod 000 is still readable)')
+            else:
+                p = run_dup([str(nested)])
+                blob = p.stdout + p.stderr
+                got = p.returncode == 2 and 'ERROR' in blob and 'No candidates' not in p.stdout and 'Traceback' not in blob
+                bad += 0 if got else 1
+                print(f"  {'ok  ' if got else 'FAIL'} unreadable subdirectory gives ERROR and exit 2: exit {p.returncode} (want 2)")
+                if not got:
+                    print(blob)
+        finally:
+            secret.chmod(0o755)
+
+        # A code file that cannot be read is an incomplete scan, not "No candidates".
+        file_repo = Path(d) / 'file-locked'
+        host = file_repo / 'host'
+        host.mkdir(parents=True)
+        (host / 'channel.c').write_text('int channel;\n', encoding='utf-8')
+        (host / 'peer_main.c').write_text('int peer;\n', encoding='utf-8')
+        locked_c = host / 'locked.c'
+        locked_c.write_text('int locked;\n', encoding='utf-8')
+        locked_c.chmod(0)
+        try:
+            still_readable = True
+            try:
+                locked_c.read_bytes()
+            except OSError:
+                still_readable = False
+            if still_readable:
+                print('  ok   unreadable file skipped (chmod 000 is still readable)')
+            else:
+                p = run_dup([str(file_repo)])
+                blob = p.stdout + p.stderr
+                got = p.returncode == 2 and 'ERROR' in blob and 'No candidates' not in p.stdout and 'Traceback' not in blob
+                bad += 0 if got else 1
+                print(f"  {'ok  ' if got else 'FAIL'} unreadable code file gives ERROR and exit 2: exit {p.returncode} (want 2)")
+                if not got:
+                    print(blob)
+        finally:
+            locked_c.chmod(0o644)
 
     return bad
 
