@@ -10,8 +10,11 @@ differently from gui_providers (plain "orca" vs. the installed orca.exe).
 Rule: in host/gui_*.py, subprocess.run, call, check_call and check_output may only be used
 inside the body of a function named run_process (--wrapper NAME) that is defined at module
 top level. A method or a nested definition with that name outside such a function does not
-count. Names imported with "from subprocess import ..." (including "as" aliases) are checked
-by the name that was actually imported. subprocess.Popen is out of scope.
+count. Names imported with "from subprocess import ..." (including "as" aliases and
+"import *") are checked by the name that was actually imported. A star import brings in
+run, call, check_call and check_output. Attribute paths such as self.subprocess.run are
+the same APIs. subprocess.Popen is out of scope.
+--wrapper NAME must be a Python function name and not a keyword.
 There is no exception list: a call that already catches exceptions locally, or one in
 self-test code, is reported as well.
 
@@ -22,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import keyword
 import sys
 from pathlib import Path
 
@@ -54,9 +58,28 @@ def imported_names(tree: ast.AST) -> tuple[set[str], dict[str, str]]:
                     modules.add(a.asname or "subprocess")
         elif isinstance(n, ast.ImportFrom) and n.module == "subprocess" and n.level == 0:
             for a in n.names:
-                if a.name in FORBIDDEN:
+                if a.name == "*":
+                    for name in FORBIDDEN:
+                        functions.setdefault(name, name)
+                elif a.name in FORBIDDEN:
                     functions[a.asname or a.name] = a.name
     return modules, functions
+
+
+def forbidden_attr(node: ast.AST, modules: set[str]) -> str | None:
+    """Forbidden subprocess API used as an attribute, or None.
+
+    Matches subprocess.run when subprocess is the imported module, and also
+    self.subprocess.run (any object's .subprocess.run/call/check_call/check_output).
+    """
+    if not isinstance(node, ast.Attribute) or node.attr not in FORBIDDEN:
+        return None
+    value = node.value
+    if isinstance(value, ast.Name) and value.id in modules:
+        return node.attr
+    if isinstance(value, ast.Attribute) and value.attr == "subprocess":
+        return node.attr
+    return None
 
 
 def scan_file(path: Path, wrapper: str) -> list[dict]:
@@ -68,15 +91,8 @@ def scan_file(path: Path, wrapper: str) -> list[dict]:
             parents[c] = n
     hits = []
     for n in ast.walk(tree):
-        what = None
-        if (
-            isinstance(n, ast.Attribute)
-            and isinstance(n.value, ast.Name)
-            and n.value.id in modules
-            and n.attr in FORBIDDEN
-        ):
-            what = n.attr
-        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in functions:
+        what = forbidden_attr(n, modules)
+        if what is None and isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in functions:
             what = functions[n.id]
         if what is None:
             continue
@@ -107,7 +123,7 @@ def scan_file(path: Path, wrapper: str) -> list[dict]:
 
 
 def wrapper_name(value: str) -> str:
-    if not value.isidentifier():
+    if not value.isidentifier() or keyword.iskeyword(value):
         raise argparse.ArgumentTypeError(f"not a Python function name: {value!r}")
     return value
 

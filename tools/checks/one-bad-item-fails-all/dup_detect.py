@@ -2,9 +2,14 @@
 """Find duplicates of the PB-1 / PB-3 type: one unparseable item fails the whole operation.
 
 Usage: dup_detect.py [REPO]
-  Without REPO, the repository that contains this script is checked (when the current
-  directory is not a potetobot repository).
-Exit: 0 = no candidates, 1 = at least one candidate, 2 = could not run.
+  A potetobot root contains both host/channel.c and host/peer_main.c (same rule as
+  repro_check.sh). Without REPO, the current directory is used when it is a potetobot
+  root; otherwise the repository that contains this script is checked.
+  Paths are physical (symlinks are resolved).
+Exit: 0 = no candidates, 1 = at least one candidate,
+      2 = ERROR (could not run, including when zero code files were scanned, a
+      repository marker could not be read, or a file or subdirectory in the scan
+      could not be read).
 
 Heuristics (C and Python):
   1. A small fgets() buffer in the same function as an abort (return/exit) when a
@@ -17,12 +22,17 @@ Heuristics (C and Python):
      host/channel.c fill_chat was missed by heuristic 2.
   4. (propagation) A loop in a C function that calls another function of the same file
      already reported by heuristic 2 or 3 (or by this rule) and returns -1 when that
-     call fails. This reports callers such as collect_open_chats, which turn one bad
+     call fails. The failing call must sit inside the loop body. A function that merely
+     contains some other loop, with the failing call outside it, is not reported.
+     This reports callers such as collect_open_chats, which turn one bad
      row in fill_chat into a failure of the whole list. Repeated until nothing new is found.
-  5. (Python, AST) Inside one function: a loop that reads lines (readline(), or iterates
-     splitlines()/readlines()/stdin) and, in the same loop body, calls sys.exit() or raises a
-     new exception outside an except handler. A bare re-raise of an I/O error inside an
-     except handler is not a bad-line abort and is not reported.
+  5. (Python, AST) Inside one function: a loop that reads lines and, in the same loop
+     body, calls sys.exit() or raises a new exception outside an except handler.
+     Reading lines means readline(), iterating splitlines()/readlines()/stdin, or
+     `for line in fh` (the target name is line and the iterator is a bare name).
+     A loop inside a nested function belongs to that function, not the outer one.
+     A bare re-raise of an I/O error inside an except handler is not a bad-line abort
+     and is not reported.
 
 Output is a list of candidates for a human to review. It is not a pass/fail verdict:
 whether the bug type is fixed is decided by repro_check.sh.
@@ -33,6 +43,7 @@ Known instances: PB-1 host/peer_main.c, PB-3 host/channel.c
 from __future__ import annotations
 
 import ast
+import os
 import re
 import sys
 from pathlib import Path
@@ -70,15 +81,103 @@ TAKE_STRING_FAIL_RETURN_RE = re.compile(
 BRACE_WALK_RE = re.compile(r"match_brace|\*\w+\s*!=\s*'\{'|\*p\s*==\s*'\{'")
 
 
-def iter_code_files(repo: Path):
-    for path in repo.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in CODE_SUFFIXES:
-            continue
+def _read_error(exc: OSError) -> str:
+    target = exc.filename if isinstance(exc.filename, str) and exc.filename else ""
+    if target:
+        return f"cannot read {target}: {exc}"
+    return f"cannot read: {exc}"
+
+
+def iter_code_files(repo: Path, errors: list[str]):
+    """Yield code files under repo. Append a message for each unreadable directory.
+
+    Directories named in SKIP_DIRS are not entered. An unreadable directory that
+    would have been scanned is recorded instead of being skipped, so the scan
+    does not report "No candidates" for a tree it could not read.
+    Only regular files are opened. A FIFO or a dangling symlink with a code
+    suffix is skipped, so read_text() cannot block or fail on it.
+    """
+
+    def on_error(exc: OSError) -> None:
+        errors.append(_read_error(exc))
+
+    # os.walk, not Path.walk: Path.walk exists only on Python 3.12 and newer.
+    for dirpath, dirnames, filenames in os.walk(repo, onerror=on_error):
+        directory = Path(dirpath)
         # Only directories inside the repo count. Comparing the absolute path would skip
         # every file when the repo itself is located under e.g. .../build/ (PB-13).
-        if any(part in SKIP_DIRS for part in path.relative_to(repo).parts[:-1]):
+        rel_parts = directory.relative_to(repo).parts
+        if any(part in SKIP_DIRS for part in rel_parts):
+            dirnames.clear()
             continue
-        yield path
+        dirnames[:] = [name for name in dirnames if name not in SKIP_DIRS]
+        for name in filenames:
+            path = directory / name
+            if path.suffix.lower() not in CODE_SUFFIXES:
+                continue
+            try:
+                regular = path.is_file()
+            except OSError as exc:
+                errors.append(_read_error(exc))
+                continue
+            if not regular:
+                continue
+            yield path
+
+
+def _closing_brace(text: str, open_index: int) -> int | None:
+    """Index of the '}' that matches text[open_index] == '{'.
+
+    Braces inside string or character literals, // line comments, and /* */
+    block comments do not count. A /* or // inside a literal is not a comment.
+    A // comment continues across a backslash-newline, matching C's line splice.
+    """
+    i = open_index
+    depth = 0
+    in_str = None
+    esc = False
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n:
+                # Phase 2 splices a backslash-newline before comments are removed,
+                # so the } on the next physical line is still inside this comment.
+                if text[i] == "\\" and i + 1 < n and text[i + 1] == "\n":
+                    i += 2
+                    continue
+                if text[i] == "\n":
+                    break
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i = n if i + 1 >= n else i + 2
+            continue
+        if ch in ('"', "'"):
+            in_str = ch
+            esc = False
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
 
 
 def functions_in_c(text: str):
@@ -90,30 +189,21 @@ def functions_in_c(text: str):
     for m in start_re.finditer(text):
         name = m.group(1)
         body_start = m.end() - 1  # the '{'
-        i = body_start
-        depth = 0
-        in_str = None
-        esc = False
-        while i < len(text):
-            ch = text[i]
-            if in_str:
-                if esc:
-                    esc = False
-                elif ch == "\\":
-                    esc = True
-                elif ch == in_str:
-                    in_str = None
-            else:
-                if ch in ('"', "'"):
-                    in_str = ch
-                elif ch == "{":
-                    depth += 1
-                elif ch == "}":
-                    depth -= 1
-                    if depth == 0:
-                        yield name, m.start(), text[m.start() : i + 1]
-                        break
-            i += 1
+        end = _closing_brace(text, body_start)
+        if end is not None:
+            yield name, m.start(), text[m.start() : end + 1]
+
+
+def c_loop_spans(body: str):
+    """(start, end) offsets of each item-loop body inside one function. end is exclusive."""
+    for m in ITEM_LOOP_RE.finditer(body):
+        open_index = m.end() - 1
+        if open_index < 0 or body[open_index] != "{":
+            continue
+        end = _closing_brace(body, open_index)
+        if end is None:
+            continue
+        yield open_index, end + 1
 
 
 def line_no(text: str, index: int) -> int:
@@ -183,31 +273,35 @@ def scan_c_file(path: Path, text: str, repo: Path) -> list[dict]:
                         "detail": "loop reads a field with take_string() and returns -1 when it fails",
                     }
                 )
-    # Heuristic 4: propagate. A looping caller that returns -1 when an already-flagged
-    # function of this file fails turns one bad item into a failure of the whole call.
+    # Heuristic 4: propagate. The failing call has to be inside the loop body.
+    # A function that has a loop somewhere else, and returns -1 on a callee
+    # outside that loop, is not this bug: one bad item did not fail the loop.
     flagged = {h["function"] for h in hits if h["kind"] in LOOP_KINDS}
     changed = True
     while changed:
         changed = False
         for name, start, body in funcs:
-            if name in flagged or not ITEM_LOOP_RE.search(body):
+            if name in flagged:
                 continue
-            callee = next(
-                (
-                    c
-                    for c in sorted(flagged)
-                    if re.search(
-                        r"\b" + re.escape(c) + r"\s*\([^;]*?\)\s*(?:!=\s*0|<\s*0)\s*\)\s*\{\s*return\s+-1\s*;",
-                        body,
-                        re.S,
-                    )
-                ),
-                None,
-            )
-            if callee is None:
+            found = None
+            for callee in sorted(flagged):
+                pat = re.compile(
+                    r"\b"
+                    + re.escape(callee)
+                    + r"\s*\([^;]*?\)\s*(?:!=\s*0|<\s*0)\s*\)\s*\{\s*return\s+-1\s*;",
+                    re.S,
+                )
+                for span_start, span_end in c_loop_spans(body):
+                    match = pat.search(body, span_start, span_end)
+                    if match:
+                        found = (callee, match.start())
+                        break
+                if found is not None:
+                    break
+            if found is None:
                 continue
-            call = re.search(r"\b" + re.escape(callee) + r"\s*\(", body)
-            call_line = line_no(text, start) + body[: call.start()].count("\n")
+            callee, call_at = found
+            call_line = line_no(text, start) + body[:call_at].count("\n")
             hits.append(
                 {
                     "file": rel,
@@ -233,6 +327,41 @@ def _loop_nodes(loop):
         stack.extend(ast.iter_child_nodes(node))
 
 
+def _loops_in_function(fn: ast.AST):
+    """Loops that belong to this function, not to a nested function or class."""
+    stack = list(getattr(fn, "body", []))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            continue
+        if isinstance(node, (ast.For, ast.While)):
+            yield node
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _reads_lines(loop: ast.AST) -> bool:
+    if isinstance(loop, ast.For):
+        it = ast.unparse(loop.iter)
+        if any(k in it for k in ("splitlines", "readlines", "stdin")):
+            return True
+        # for line in fh: a file object yields lines. The target name is the signal;
+        # for item in items is a different loop and is not treated as line reading.
+        if (
+            isinstance(loop.target, ast.Name)
+            and loop.target.id == "line"
+            and isinstance(loop.iter, ast.Name)
+        ):
+            return True
+    for node in _loop_nodes(loop):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "readline"
+        ):
+            return True
+    return False
+
+
 def _in_except_handler(loop, target) -> bool:
     for node in _loop_nodes(loop):
         if isinstance(node, ast.ExceptHandler):
@@ -252,21 +381,10 @@ def scan_python_file(path: Path, text: str, repo: Path) -> list[dict]:
     for fn in ast.walk(tree):
         if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
-        for loop in ast.walk(fn):
-            if not isinstance(loop, (ast.For, ast.While)):
-                continue
-            reads_lines = False
-            if isinstance(loop, ast.For):
-                it = ast.unparse(loop.iter)
-                reads_lines = any(k in it for k in ("splitlines", "readlines", "stdin"))
+        for loop in _loops_in_function(fn):
+            reads_lines = _reads_lines(loop)
             aborts = []
             for node in _loop_nodes(loop):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "readline"
-                ):
-                    reads_lines = True
                 if isinstance(node, ast.Call) and ast.unparse(node.func) in ("sys.exit", "exit"):
                     aborts.append(node)
                 elif isinstance(node, ast.Raise) and node.exc is not None and not _in_except_handler(loop, node):
@@ -284,29 +402,78 @@ def scan_python_file(path: Path, text: str, repo: Path) -> list[dict]:
     return hits
 
 
+# Same root rule as repro_check.sh: both translation units the checks are about.
+REPO_MARKERS = ("host/peer_main.c", "host/channel.c")
+
+
+def _marker_error(repo: Path) -> str | None:
+    """None when repo is a potetobot root. Otherwise one ERROR line.
+
+    Permission errors are reported as ERROR. They are not treated as a missing file
+    and they are not allowed to escape as a traceback.
+    """
+    try:
+        is_dir = repo.is_dir()
+    except OSError as exc:
+        return f"ERROR: cannot read {repo}: {exc}"
+    if not is_dir:
+        return f"ERROR: {repo} is not an existing directory"
+    try:
+        present = [(repo / rel).is_file() for rel in REPO_MARKERS]
+    except OSError as exc:
+        return f"ERROR: cannot read {repo}: {exc}"
+    if not all(present):
+        return (
+            f"ERROR: {repo} does not look like potetobot"
+            " (missing host/peer_main.c or host/channel.c)"
+        )
+    return None
+
+
+def _script_repo() -> Path:
+    return (Path(__file__).resolve().parent / "../../..").resolve()
+
+
 def main() -> int:
     repo_arg = sys.argv[1] if len(sys.argv) > 1 else ""
-    script_dir = Path(__file__).resolve().parent
+    script_repo = _script_repo()
     if repo_arg:
-        repo = Path(repo_arg).resolve()
-    elif (Path.cwd() / "host" / "channel.c").is_file():
+        raw = Path(repo_arg)
+        try:
+            is_dir = raw.is_dir()
+        except OSError as exc:
+            print(f"ERROR: cannot read {repo_arg}: {exc}", file=sys.stderr)
+            return 2
+        if not is_dir:
+            # Keep the path the user typed (do not resolve a missing path).
+            print(f"ERROR: {repo_arg} is not an existing directory", file=sys.stderr)
+            return 2
+        repo = raw.resolve()
+    elif _marker_error(Path.cwd()) is None:
         repo = Path.cwd()
-    elif (script_dir / "../../../host/channel.c").is_file():
-        repo = (script_dir / "../../..").resolve()
+    elif _marker_error(script_repo) is None:
+        repo = script_repo
     else:
-        print("usage: dup_detect.py /path/to/potetobot", file=sys.stderr)
+        err = _marker_error(script_repo)
+        if err is not None and "cannot read" in err:
+            print(err, file=sys.stderr)
+            return 2
+        print("ERROR: no repository found; usage: dup_detect.py /path/to/potetobot", file=sys.stderr)
         return 2
-    if not (repo / "host" / "channel.c").is_file():
-        print(f"ERROR: {repo} does not look like potetobot (missing host/channel.c)", file=sys.stderr)
+    err = _marker_error(repo)
+    if err is not None:
+        print(err, file=sys.stderr)
         return 2
 
     hits: list[dict] = []
     scanned = 0
-    for path in iter_code_files(repo):
+    read_errors: list[str] = []
+    for path in iter_code_files(repo, read_errors):
         scanned += 1
         try:
             text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc:
+            read_errors.append(_read_error(exc))
             continue
         if path.suffix.lower() in {".c", ".h", ".cc", ".cpp", ".hpp"}:
             hits.extend(scan_c_file(path, text, repo))
@@ -327,6 +494,10 @@ def main() -> int:
     print(f"== type: one-bad-item-fails-all  (duplicate scan)")
     print(f"repo: {repo}")
     print(f"scanned files: {scanned}")
+    if read_errors:
+        for message in read_errors:
+            print(f"ERROR: {message}", file=sys.stderr)
+        return 2
     if scanned == 0:
         print("ERROR: no code files were scanned; the scan could not run", file=sys.stderr)
         return 2

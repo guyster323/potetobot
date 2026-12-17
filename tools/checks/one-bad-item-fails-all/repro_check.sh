@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Recurrence type (PB-1 / PB-3 / PB-8): one unparseable or oversized item fails the whole operation.
 # Usage: repro_check.sh [REPO]
-#   Without REPO, the current directory is used if it is a potetobot repository; otherwise
-#   the repository that contains this script is checked (not the current directory).
+#   A potetobot root contains both host/channel.c and host/peer_main.c (same rule as
+#   dup_detect.py). Without REPO, the current directory is used if it is a potetobot
+#   root; otherwise the repository that contains this script is checked (not the
+#   current directory). The chosen path is physical (symlinks are resolved).
 # Exit: 0 = type not present (fixed), 1 = type still present,
 #       2 = ERROR: could not run, or a probe gave an unexpected result (never reported as PRESENT).
 
 set -u
 set -o pipefail
 
-SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+SCRIPT_DIR=$(cd -P "$(dirname "$0")" && pwd)
 REPO=${1:-}
 
 setup_error() {
@@ -19,15 +21,15 @@ setup_error() {
 }
 if [[ -z "$REPO" ]]; then
   if [[ -f host/peer_main.c && -f host/channel.c ]]; then
-    REPO=$(pwd)
-  elif [[ -f "$SCRIPT_DIR/../../../host/channel.c" ]]; then
-    REPO=$(cd "$SCRIPT_DIR/../../.." && pwd)
+    REPO=$(pwd -P)
+  elif [[ -f "$SCRIPT_DIR/../../../host/peer_main.c" && -f "$SCRIPT_DIR/../../../host/channel.c" ]]; then
+    REPO=$(cd -P "$SCRIPT_DIR/../../.." && pwd)
   else
     setup_error "no repository found; usage: $0 /path/to/potetobot"
   fi
 fi
 REPO_ARG=$REPO
-if ! REPO=$(cd "$REPO" 2>/dev/null && pwd); then
+if ! REPO=$(cd -P "$REPO" 2>/dev/null && pwd); then
   setup_error "$REPO_ARG is not an existing directory"
 fi
 
@@ -49,8 +51,14 @@ echo
 
 echo "-- PB-1 host/peer_main.c (long SAY line)"
 PEER_SRC="$WORKDIR/peer_main.c"
-if ! python3 "$SCRIPT_DIR/patch_peer.py" "$REPO/host/peer_main.c" "$PEER_SRC"; then
-  setup_error "could not stub grok_bot_is_driving"
+if ! command -v python3 >/dev/null 2>&1; then
+  setup_error "python3: command not found"
+fi
+if ! python3 "$SCRIPT_DIR/patch_peer.py" "$REPO/host/peer_main.c" "$PEER_SRC" >"$WORKDIR/patch_peer.txt" 2>&1; then
+  echo "FAIL setup: could not stub grok_bot_is_driving"
+  cat "$WORKDIR/patch_peer.txt" >&2
+  echo "SUMMARY: ERROR, could not decide (exit 2)"
+  exit 2
 fi
 
 PEER_BIN="$WORKDIR/peer"
